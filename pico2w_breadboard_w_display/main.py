@@ -8,6 +8,18 @@
 #   - Notification cards: HA publishes JSON to picokit/notify -> full-screen card, sound, RGB
 #       K1 (right) short or tap = OK,   K2 (left) short = snooze sounds 30 min
 #   - Notifications page: last 6 notifications
+#   - Garden pages (one per area, e.g. Balcony / Kitchen / Living): soil moisture tiles from the
+#     retained JSON that HA publishes to picokit/garden. Each tile: soil %, battery (incl.
+#     "100%?" when a just-low battery suddenly reports full without a recorded replacement)
+#     and a 7-day sparkline (one sample per 2 h, day markers) recorded on the Pico itself
+#     and saved to flash.
+#     Balcony plants dropping below the watering threshold raise a warn card, repeated every
+#     6 h while still dry; newly low garden batteries raise an info card.
+#   - Weather page: BOM St Kilda now, big UV block, today, 5-day strip, warnings and a wind graph
+#     in knots: last 6 h recorded on the Pico (every 15 min, RAM only) + next 24 h from the BOM
+#     hourly forecast. Data from the retained JSON that HA publishes to picokit/weather.
+#   - Pages cycle automatically (CYCLE_S), pause for CYCLE_PAUSE_S after any input; HA switch
+#     "Auto cycle pages". Tap right third of the screen = next page, left third = previous.
 #   - Joystick left/right = change page. When no card is shown:
 #       K1 short / K1 long / K2 short / joystick up/down (+hold) are sent to HA as triggers
 #       K2 long = toggle Do-not-disturb locally
@@ -21,14 +33,32 @@ from secrets import WIFI_SSID, WIFI_PASSWORD, MQTT_BROKER, MQTT_PORT, MQTT_USERN
 # ---------------- settings ----------------
 DEVICE_ID = "picokit"
 WATCHDOG = False           # set True once things work (Thonny Stop then reboots it after 8 s!)
-TZ_OFFSET_H = 1            # standard-time offset from UTC (1 = CET). <- set yours
-DST_RULE = "EU"            # "EU" (last Sun Mar..last Sun Oct) or None
+TZ_OFFSET_H = 10           # standard-time offset from UTC (10 = AEST, Melbourne)
+DST_RULE = "AU"            # "AU" (1st Sun Oct..1st Sun Apr, VIC/NSW/ACT/TAS), "EU" or None
 TOPIC_CO2, TOPIC_TEMP, TOPIC_RH = "CO2", "sensirion_temperature", "sensirion_humidity"
 CO2_WARN, CO2_ALERT = 800, 1200
 SNOOZE_MIN = 30
 ALERT_REPEAT_MIN = 5       # re-beep unacknowledged "alert" cards
 HISTORY = 6
 RGB_DIM = 6                # brightness of the idle CO2 colour on the RGB LED (0 = off)
+ALERT_GROUPS = ("Balcony",)   # garden areas that raise a card when a plant gets dry
+DRY_HYST = 5               # % above threshold before a plant counts as watered again
+STALE_MIN = 6 * 60         # sensor shown as "no data" after this many minutes
+LOW_BATT = 10              # battery % shown as low
+DRY_REMIND_H = 6           # repeat the "water the plants" card while still dry (0 = never)
+HIST_SLOT_S = 2 * 3600     # one history sample per 2 h
+HIST_LEN = 84              # 84 x 2 h = 7 days
+HIST_FILE = "garden_hist.json"
+HIST_SAVE_MIN = 120        # write history to flash every 2 h
+# Page order. "GARDEN" expands to the garden areas in the order HA sends them.
+PAGE_ORDER = ["Weather", "GARDEN", "Air", "Notifications"]
+CYCLE_S = 20               # seconds per page when auto-cycling
+CYCLE_PAUSE_S = 120        # pause cycling this long after any button / joystick / touch
+CYCLE_SKIP = ("Notifications",)
+WEATHER_TITLE = "St Kilda"
+WIND_PAST_H = 6            # hours of observed wind kept for the graph
+WIND_FUTURE_H = 24         # hours of forecast shown
+WIND_SAMPLE_S = 15 * 60    # observed wind sample interval
 
 T = DEVICE_ID
 T_AVAIL = T + "/status"
@@ -36,6 +66,9 @@ T_NOTIFY = T + "/notify"
 T_EVENT = T + "/event"
 T_DND_SET, T_DND_STATE = T + "/dnd/set", T + "/dnd/state"
 T_HA_STATUS = "homeassistant/status"
+T_GARDEN = T + "/garden"
+T_WEATHER = T + "/weather"
+T_CYCLE_SET, T_CYCLE_STATE = T + "/cycle/set", T + "/cycle/state"
 
 # ---------------- colours ----------------
 rgb = L.rgb
@@ -53,8 +86,75 @@ S = {
     "co2": None, "temp": None, "rh": None,
     "redraw": True, "air_dirty": False, "dnd_dirty": True, "disc_dirty": True,
     "wifi": False, "mqtt": False, "last_alert_beep": 0,
+    "garden": None, "dry": None, "garden_dirty": False,
+    "lowset": None, "dry_alert_t": 0,
+    "weather": None, "weather_dirty": False,
+    "cycle": True, "cycle_dirty": True, "last_input": -10_000_000, "last_flip": 0,
 }
-PAGES = ("Air", "Notifications")
+
+# ---------------- garden history (kept on the Pico, saved to flash) ----------------
+H = {"slot": None, "h": {}, "low": {}}   # h: name -> list of soil % (-1 = none); low: name -> epoch
+
+def hist_load():
+    try:
+        with open(HIST_FILE) as f:
+            d = json.load(f)
+        H["low"] = d.get("low", {})
+        if d.get("slot_s") == HIST_SLOT_S and d.get("len") == HIST_LEN:
+            H["slot"] = d.get("slot"); H["h"] = d.get("h", {})
+        else:
+            print("history format changed, starting fresh")
+        print("garden history loaded:", len(H["h"]), "sensors")
+    except Exception as e:
+        print("no garden history yet:", e)
+
+def hist_save():
+    try:
+        H["slot_s"] = HIST_SLOT_S; H["len"] = HIST_LEN
+        with open(HIST_FILE, "w") as f:
+            json.dump(H, f)
+    except Exception as e:
+        print("history save failed:", e)
+
+def hist_sample():
+    t = time.time()
+    if time.gmtime(t)[0] < 2024:          # clock not set yet
+        return False
+    slot = t // HIST_SLOT_S
+    if H["slot"] == slot:
+        return False
+    current = {}
+    if S["garden"]:
+        for area, items in S["garden"]["groups"]:
+            for it in items:
+                current[it[0]] = it[1] if (it[3] >= 0 and it[3] <= STALE_MIN) else -1
+    gap = HIST_LEN if H["slot"] is None else min(HIST_LEN, slot - H["slot"])
+    for name in set(list(H["h"].keys()) + list(current.keys())):
+        lst = H["h"].get(name) or [-1] * HIST_LEN
+        if gap > 1:
+            lst = lst[gap - 1:] + [-1] * (gap - 1)
+        lst = lst[1:] + [current.get(name, -1)]
+        H["h"][name] = lst[-HIST_LEN:]
+    H["slot"] = slot
+    return True
+
+def pages():
+    out = []
+    for p in PAGE_ORDER:
+        if p == "GARDEN":
+            if S["garden"]:
+                out += [x[0] for x in S["garden"]["groups"]]
+        else:
+            out.append(p)
+    return out
+
+def is_garden(name):
+    return name not in ("Air", "Notifications", "Weather")
+
+def page_name():
+    p = pages()
+    S["page"] %= len(p)
+    return p[S["page"]]
 
 # ---------------- helpers ----------------
 def ticks():
@@ -111,12 +211,22 @@ def _last_sunday(y, m):
             pass
         d -= 1
 
+def _first_sunday(y, m):
+    for d in range(1, 8):
+        t = time.mktime((y, m, d, 0, 0, 0, 0, 0))   # 00:00 UTC
+        if time.gmtime(t)[6] == 6:
+            return t
+
 def local_time():
     t = time.time()
     off = TZ_OFFSET_H * 3600
+    y = time.gmtime(t)[0]
     if DST_RULE == "EU":
-        y = time.gmtime(t)[0]
         if _last_sunday(y, 3) <= t < _last_sunday(y, 10):
+            off += 3600
+    elif DST_RULE == "AU":
+        # starts 1st Sun Oct 02:00 AEST, ends 1st Sun Apr 03:00 AEDT = both Sat 16:00 UTC
+        if t >= _first_sunday(y, 10) - 8 * 3600 or t < _first_sunday(y, 4) - 8 * 3600:
             off += 3600
     return time.localtime(t + off)
 
@@ -146,7 +256,12 @@ def draw_clock():
 
 def draw_header():
     L.fill_rect(0, 0, L.W, 36, HDR_BG)
-    L.text(PAGES[S["page"]], 10, 10, WHITE, HDR_BG, 2)
+    name = page_name()
+    if S["garden"] and is_garden(name):
+        name = "{} <{}%".format(name, S["garden"]["thr"])
+    elif name == "Weather":
+        name = WEATHER_TITLE
+    L.text(name[:17], 10, 10, WHITE, HDR_BG, 2)
     draw_status()
     draw_clock()
 
@@ -194,19 +309,382 @@ def draw_card():
     L.text(n["time"], 8, 260, WHITE, bg, 2)
     draw_footer("< K2 snooze", "OK K1 >", bg)
 
+TILE_BG = rgb(30, 30, 42)
+SPARK_BG = rgb(18, 18, 26)
+THR_LINE = rgb(110, 40, 40)
+
+def _item(it):
+    # tolerate older 4-field payloads
+    it = list(it) + [0, -1]
+    return it[0], it[1], it[2], it[3], it[4], it[5]
+
+def battery_note(name, batt, low, rep_days):
+    """Returns (text, colour). Remembers low events to catch fake 100% readings."""
+    now = time.time()
+    if low or (0 <= batt <= LOW_BATT):
+        return "bat {}%".format(batt if batt >= 0 else "?"), C_BAD
+    if batt >= 90 and name in H["low"]:
+        replaced_at = now - rep_days * 86400 if rep_days >= 0 else 0
+        if replaced_at < H["low"][name]:
+            return "bat {}%?".format(batt), C_WARN     # jumped to full without a replacement
+        del H["low"][name]                            # replacement recorded: trust it
+    if batt < 0:
+        return "bat --", GREY
+    return "bat {}%".format(batt), GREY
+
+def spark(x, y, w, h, data, thr, col):
+    L.fill_rect(x, y, w, h, SPARK_BG)
+    ty = y + h - 1 - (thr * (h - 1)) // 100                       # threshold line
+    for xx in range(x, x + w, 4):
+        L.fill_rect(xx, ty, 2, 1, THR_LINE)
+    n = len(data)
+    per_day = 86400 // HIST_SLOT_S                                  # day markers
+    for k in range(n - 1 - per_day, 0, -per_day):
+        L.fill_rect(x + (k * (w - 1)) // (n - 1), y, 1, h, TILE_BG)
+    prev = None
+    for i, v in enumerate(data):
+        px = x + (i * (w - 1)) // (n - 1)
+        if v < 0:
+            prev = None
+            continue
+        py = y + h - 1 - (min(v, 100) * (h - 1)) // 100
+        if prev is None:
+            L.fill_rect(px, py, 1, 1, col)
+        else:
+            top, bot = min(prev[1], py), max(prev[1], py)
+            L.fill_rect(prev[0] + 1, prev[1], max(px - prev[0] - 1, 0), 1, col)
+            L.fill_rect(px, top, 1, bot - top + 1, col)
+        prev = (px, py)
+
+def draw_garden(area):
+    L.fill_rect(0, 36, L.W, L.H - 66, BLACK)
+    g = S["garden"]
+    items = []
+    for name, lst in g["groups"]:
+        if name == area:
+            items = lst
+    if not items:
+        return
+    thr = g["thr"]
+    n = len(items)
+    cols = 3 if n > 4 else 2
+    rows = (n + cols - 1) // cols
+    top, gap = 40, 4
+    tw = (L.W - gap * (cols + 1)) // cols
+    th = (L.H - 30 - top - gap * rows) // rows
+    for i, it in enumerate(items):
+        pname, m, batt, age, low, rep_days = _item(it)
+        x = gap + (i % cols) * (tw + gap)
+        y = top + (i // cols) * (th + gap)
+        stale = age < 0 or age > STALE_MIN
+        if m < 0 or stale:
+            col = GREY
+        elif m < thr:
+            col = C_BAD
+        elif m < thr + 10:
+            col = C_WARN
+        else:
+            col = C_GOOD
+        L.fill_rect(x, y, tw, th, TILE_BG)
+        L.fill_rect(x, y, 6, th, col)
+        # name, then value, then sparkline, then battery / stale line
+        L.text(pname[:(tw - 18) // 16], x + 12, y + 6, WHITE, TILE_BG, 2)
+        val = "--" if m < 0 else "{}%".format(m)
+        sc = 3 if th < 150 else 5
+        L.text(val, x + 12, y + 26, col, TILE_BG, sc)
+        sy = y + 26 + 8 * sc + 6
+        sh = th - (sy - y) - 16
+        if sh > 8:
+            spark(x + 12, sy, tw - 18, sh, H["h"].get(pname, [-1] * HIST_LEN), thr, col)
+        # bottom line: stale warning or battery
+        if stale:
+            note, ncol = ("no data" if age < 0 else "{}h old".format(age // 60)), C_WARN
+        else:
+            note, ncol = battery_note(pname, batt, low, rep_days)
+        L.text(note[:(tw - 14) // 8], x + 12, y + th - 11, ncol, TILE_BG, 1)
+
+def on_garden(payload):
+    try:
+        d = json.loads(payload)
+        d["thr"] = int(d.get("thr", 30))
+        d["groups"]
+    except Exception as e:
+        print("bad garden payload:", e)
+        return
+    thr = d["thr"]
+    first = S["dry"] is None
+    dry = set() if first else S["dry"]
+    lowset = set() if S["lowset"] is None else S["lowset"]
+    newly_dry, newly_low = [], []
+    for area, items in d["groups"]:
+        for it in items:
+            pname, m, batt, age, low, rep_days = _item(it)
+            is_low = bool(low) or (0 <= batt <= LOW_BATT)
+            if is_low and pname not in H["low"] and time.gmtime()[0] >= 2024:
+                H["low"][pname] = time.time()       # remember for fake-100% detection
+            if is_low and pname not in lowset:
+                lowset.add(pname)
+                newly_low.append(pname)
+            elif not is_low and pname in lowset:
+                lowset.discard(pname)
+            if area not in ALERT_GROUPS or m < 0 or age < 0 or age > STALE_MIN:
+                continue
+            if m < thr and pname not in dry:
+                dry.add(pname)
+                newly_dry.append("{} {}%".format(pname, m))
+            elif m >= thr + DRY_HYST and pname in dry:
+                dry.discard(pname)
+    S["dry"] = dry
+    S["lowset"] = lowset
+    S["garden"] = d
+    S["garden_dirty"] = True
+    if first:
+        S["dry_alert_t"] = ticks()     # after boot: no burst of cards, reminders still apply
+        return
+    if newly_dry:
+        S["dry_alert_t"] = ticks()
+        new_notification(json.dumps({"title": "Water the plants",
+                                     "message": ", ".join(newly_dry) + " (below {}%)".format(thr),
+                                     "level": "warn"}))
+    if newly_low:
+        new_notification(json.dumps({"title": "Garden batteries",
+                                     "message": "Replace batteries: " + ", ".join(newly_low),
+                                     "level": "info"}))
+
+def dry_reminder():
+    if not DRY_REMIND_H or not S["dry"] or S["card"]:
+        return
+    if since(S["dry_alert_t"]) < DRY_REMIND_H * 3600_000:
+        return
+    S["dry_alert_t"] = ticks()
+    vals = {}
+    for area, items in S["garden"]["groups"]:
+        for it in items:
+            vals[it[0]] = it[1]
+    names = ["{} {}%".format(p, vals.get(p, "?")) for p in sorted(S["dry"])]
+    new_notification(json.dumps({"title": "Still dry",
+                                 "message": ", ".join(names) + " - water the balcony",
+                                 "level": "warn"}))
+
+C_HOT, C_COLD, C_RAIN = rgb(255, 140, 60), rgb(110, 170, 255), rgb(80, 150, 255)
+YELLOW = rgb(240, 220, 0)
+C_UVX = rgb(170, 60, 230)
+GRID = rgb(45, 45, 60)
+C_OBS, C_OBS_G = WHITE, rgb(130, 130, 140)
+C_FC, C_FC_G = rgb(80, 170, 255), rgb(40, 90, 150)
+
+def _f(v, default=None):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+def uv_info(v):
+    """(colour, text colour, category) for a UV index."""
+    v = _f(v)
+    if v is None:
+        return GREY, WHITE, "--"
+    if v < 3:
+        return C_GOOD, BLACK, "LOW"
+    if v < 6:
+        return YELLOW, BLACK, "MODERATE"
+    if v < 8:
+        return C_HOT, BLACK, "HIGH"
+    if v < 11:
+        return C_BAD, WHITE, "V HIGH"
+    return C_UVX, WHITE, "EXTREME"
+
+def uv_colour(v):
+    return uv_info(v)[0]
+
+def compass(b):
+    if isinstance(b, str):
+        return b[:3]
+    d = _f(b)
+    if d is None or d < 0:
+        return ""
+    pts = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+           "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+    return pts[int((d % 360) / 22.5 + 0.5) % 16]
+
+def parts(x, y, segs, scale, bg=BLACK):
+    # draw [(text, colour), ...] side by side; returns end x
+    for t, c in segs:
+        if t:
+            x += L.text(t, x, y, c, bg, scale)
+    return x
+
+# --- observed wind history (RAM only): list of (epoch, speed_kn, gust_kn) ---
+WIND = []
+_wind_slot = [None]
+
+def wind_sample():
+    w = S["weather"]
+    t = time.time()
+    if not w or time.gmtime(t)[0] < 2024:
+        return False
+    slot = t // WIND_SAMPLE_S
+    if slot == _wind_slot[0]:
+        return False
+    sp = _f(w.get("now", {}).get("ws"))
+    if sp is None:
+        return False
+    _wind_slot[0] = slot
+    WIND.append((t, sp, _f(w["now"].get("wg"), -1)))
+    while WIND and t - WIND[0][0] > (WIND_PAST_H + 0.5) * 3600:
+        WIND.pop(0)
+    return True
+
+def _polyline(pts, col, gap_h):
+    # pts: [(t_hours, y_px)] sorted; draws 1-px line, breaks where points are > gap_h apart
+    prev = None
+    for t, x, y in pts:
+        if prev and t - prev[0] <= gap_h:
+            x0, y0 = prev[1], prev[2]
+            if x == x0:
+                L.fill_rect(x, min(y0, y), 1, abs(y - y0) + 1, col)
+            else:
+                ly = y0
+                for xx in range(x0 + 1, x + 1):
+                    yy = y0 + (y - y0) * (xx - x0) // (x - x0)
+                    L.fill_rect(xx, min(ly, yy), 1, abs(yy - ly) + 1, col)
+                    ly = yy
+        else:
+            L.fill_rect(x, y, 1, 1, col)
+        prev = (t, x, y)
+
+def draw_wind_graph(x0, y0, w, h, wf):
+    span = WIND_PAST_H + WIND_FUTURE_H
+    now = time.time()
+    past = [((e - now) / 3600, sp, g) for e, sp, g in WIND]
+    fut = [(_f(r[0], 99), _f(r[1], -1), _f(r[2], -1), r[3] if len(r) > 3 else "") for r in wf]
+    fut = [r for r in fut if -1 <= r[0] <= WIND_FUTURE_H]
+    vals = [v for p in past for v in p[1:]] + [v for p in fut for v in p[1:3]]
+    top = max([20] + vals) + 5
+    top = int((top + 9) // 10 * 10)
+    def X(t):
+        return x0 + int((t + WIND_PAST_H) * (w - 1) / span)
+    def Y(v):
+        return y0 + h - 1 - int(min(v, top) * (h - 1) / top)
+    L.fill_rect(x0, y0, w, h, SPARK_BG)
+    for k in range(10, top, 10):                       # horizontal grid + labels
+        L.fill_rect(x0, Y(k), w, 1, GRID)
+        L.text(str(k), x0 - 18, Y(k) - 3, GREY, BLACK, 1)
+    L.text("kn", x0 - 18, y0, GREY, BLACK, 1)
+    # vertical ticks every 6 h, labelled with forecast direction
+    dir_at = {}
+    for t, sp, g, b in fut:
+        dir_at[int(round(t))] = compass(b)
+    L.fill_rect(x0, y0 + h + 1, w, 10, BLACK)
+    for hh in range(-WIND_PAST_H, WIND_FUTURE_H + 1, 6):
+        x = X(hh)
+        L.fill_rect(x, y0, 1, h, WHITE if hh == 0 else GRID)
+        lab = "now" if hh == 0 else "{:+d}h".format(hh)
+        if hh > 0 and dir_at.get(hh):
+            lab += " " + dir_at[hh]
+        lx = min(max(x - len(lab) * 4, x0), x0 + w - len(lab) * 8)
+        L.text(lab, lx, y0 + h + 2, WHITE if hh == 0 else GREY, BLACK, 1)
+    # lines: gusts first (dimmer), then mean wind
+    _polyline([(t, X(t), Y(g)) for t, sp, g in past if g >= 0], C_OBS_G, 0.6)
+    _polyline([(t, X(t), Y(sp)) for t, sp, g in past], C_OBS, 0.6)
+    _polyline([(t, X(t), Y(g)) for t, sp, g, b in fut if g >= 0], C_FC_G, 1.6)
+    _polyline([(t, X(t), Y(sp)) for t, sp, g, b in fut if sp >= 0], C_FC, 1.6)
+    if not past:
+        L.text("history fills in", x0 + 4, y0 + 4, GREY, SPARK_BG, 1)
+
+def draw_uv_block(x, y, w, h, uv, uvmax):
+    bg, fg, cat = uv_info(uv)
+    L.fill_rect(x, y, w, h, bg)
+    L.text("UV now", x + 6, y + 5, fg, bg, 1)
+    mx = "max " + (uvmax or "--")
+    L.text(mx, x + w - 6 - len(mx) * 8, y + 5, fg, bg, 1)
+    v = _f(uv)
+    val = "--" if v is None else ("{:.0f}".format(v) if v >= 10 else "{:.1f}".format(v))
+    sc = 6 if len(val) * 48 <= w - 12 else 5
+    L.text(val, x + (w - len(val) * 8 * sc) // 2, y + 16, fg, bg, sc)
+    L.text(cat, x + (w - len(cat) * 16) // 2, y + h - 20, fg, bg, 2)
+
+def draw_weather():
+    L.fill_rect(0, 36, L.W, L.H - 66, BLACK)
+    w = S["weather"]
+    if not w:
+        text_c("waiting for weather...", 140, GREY, BLACK, 2)
+        return
+    nw, td = w.get("now", {}), w.get("today", {})
+    # --- left: now (x 8..200) ---
+    L.text((nw.get("t") or "--") + "C", 8, 42, WHITE, BLACK, 5)
+    parts(8, 88, [("feels ", GREY), ((nw.get("fl") or "--") + "C", WHITE)], 2)
+    parts(8, 108, [("RH ", GREY), ((nw.get("rh") or "--") + "%", WHITE),
+                   ("  rain ", GREY), ((nw.get("rain") or "0") + "mm", C_RAIN)], 1)
+    sun = w.get("sun") or ["", ""]
+    parts(8, 118, [("sun ", GREY), (sun[0], WHITE), (" - ", GREY), (sun[1], WHITE)], 1)
+    # --- middle: today (x 206..328, 15 chars at scale 1) ---
+    xm = 206
+    L.text("Today", xm, 42, GREY, BLACK, 1)
+    parts(xm, 54, [(td.get("max") or "--", C_HOT), ("/" if td.get("min") else "", GREY),
+                   (td.get("min") or "", C_COLD)], 3)
+    amt = (td.get("amt") or "").replace(" to ", "-").replace(" ", "")
+    parts(xm, 82, [("rain ", GREY), ((td.get("pop") or "0") + "% ", C_RAIN), (amt[:7], C_RAIN)], 1)
+    yy = 94
+    for ln in wrap(td.get("txt") or "", 15)[:2]:
+        L.text(ln, xm, yy, WHITE, BLACK, 1); yy += 10
+    warn = w.get("warn") or ""
+    if warn not in ("", "0"):
+        L.fill_rect(xm, 114, 122, 10, C_BAD)
+        L.text(("WARNINGS: " + warn)[:15], xm + 1, 115, WHITE, C_BAD, 1)
+    elif td.get("fire"):
+        parts(xm, 116, [("fire ", GREY), (td["fire"][:10], C_HOT)], 1)
+    # --- right: big UV block ---
+    draw_uv_block(334, 40, 142, 84, nw.get("uv"), td.get("uvmax"))
+    # --- wind: header + graph ---
+    L.fill_rect(0, 128, L.W, 16, BLACK)
+    parts(8, 128, [("Wind ", GREY), (nw.get("wd") or "", WHITE), (" " + (nw.get("ws") or "--") + "kn", WHITE),
+                   ("  gust " + nw["wg"] + "kn" if nw.get("wg") else "", C_OBS_G)], 2)
+    draw_wind_graph(26, 148, L.W - 32, 66, w.get("wf") or [])
+    parts(L.W - 6 - 15 * 8, 150, [("obs", C_OBS), (" / ", GREY), ("forecast", C_FC)], 1, SPARK_BG)
+    # --- bottom: 5-day strip (y 230..286) ---
+    days = w.get("days") or []
+    if days:
+        cw = (L.W - 6) // len(days)
+        for i, d in enumerate(days):
+            name, mx, mn, pop, icon = (list(d) + ["", "", "", "", ""])[:5]
+            x = 4 + i * cw
+            L.fill_rect(x, 230, cw - 4, 56, TILE_BG)
+            L.text(name[:3], x + 4, 234, WHITE, TILE_BG, 2)
+            pp = (pop or "0") + "%"
+            L.text(pp, x + cw - 8 - len(pp) * 8, 238, C_RAIN, TILE_BG, 1)
+            parts(x + 4, 254, [(mx or "--", C_HOT), ("/", GREY), (mn or "--", C_COLD)], 2, TILE_BG)
+            L.text(icon.replace("_", " ").replace("-", " ")[:(cw - 12) // 8], x + 4, 274, GREY, TILE_BG, 1)
+
+def on_weather(payload):
+    try:
+        S["weather"] = json.loads(payload)
+        S["weather_dirty"] = True
+        if not WIND:
+            wind_sample()          # first point right away
+    except Exception as e:
+        print("bad weather payload:", e)
+
 def redraw():
     if S["card"]:
         draw_card()
     else:
         draw_header()
-        if S["page"] == 0:
+        name = page_name()
+        if name == "Air":
             L.fill_rect(0, 36, L.W, L.H - 66, BLACK)
             draw_air_values()
-        else:
+        elif name == "Notifications":
             draw_notifications()
+        elif name == "Weather":
+            draw_weather()
+        else:
+            draw_garden(name)
         draw_footer("< pages", "pages >")
     S["redraw"] = False
     S["air_dirty"] = False
+    S["garden_dirty"] = False
+    S["weather_dirty"] = False
 
 def boot_screen(*lines):
     L.fill(BLACK)
@@ -263,6 +741,13 @@ def on_msg(topic, msg):
     topic = topic.decode(); msg = msg.decode()
     if topic == T_NOTIFY:
         new_notification(msg)
+    elif topic == T_GARDEN:
+        on_garden(msg)
+    elif topic == T_WEATHER:
+        on_weather(msg)
+    elif topic == T_CYCLE_SET:
+        S["cycle"] = msg.upper() in ("ON", "1", "TRUE")
+        S["cycle_dirty"] = True
     elif topic == T_DND_SET:
         S["dnd"] = msg.upper() in ("ON", "1", "TRUE")
         S["dnd_dirty"] = True; S["redraw"] = True
@@ -312,6 +797,10 @@ def send_discovery():
           "state_topic": T_DND_STATE, "availability_topic": T_AVAIL, "retain": True,
           "icon": "mdi:bell-off", "device": DEVICE}
     publish("homeassistant/switch/{}/dnd/config".format(DEVICE_ID), json.dumps(sw), True)
+    cy = {"name": "Auto cycle pages", "unique_id": DEVICE_ID + "_cycle", "command_topic": T_CYCLE_SET,
+          "state_topic": T_CYCLE_STATE, "availability_topic": T_AVAIL, "retain": True,
+          "icon": "mdi:autorenew", "device": DEVICE}
+    publish("homeassistant/switch/{}/cycle/config".format(DEVICE_ID), json.dumps(cy), True)
     for payload, typ, sub in TRIGGERS:
         cfg = {"automation_type": "trigger", "topic": T_EVENT, "payload": payload,
                "type": typ, "subtype": sub, "device": DEVICE}
@@ -330,12 +819,14 @@ def mqtt_connect():
         client.set_callback(on_msg)
         feed()
         client.connect()
-        for t in (T_NOTIFY, T_DND_SET, T_HA_STATUS, TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
+        for t in (T_NOTIFY, T_DND_SET, T_CYCLE_SET, T_HA_STATUS, T_GARDEN, T_WEATHER,
+                  TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
             client.subscribe(t)
         S["mqtt"] = True
         publish(T_AVAIL, "online", True)
         S["disc_dirty"] = True
         S["dnd_dirty"] = True
+        S["cycle_dirty"] = True
         print("MQTT connected")
     except Exception as e:
         print("MQTT connect failed:", e)
@@ -361,6 +852,7 @@ def feed():
 
 # ---------------- input handling ----------------
 def handle_event(kind, what):
+    S["last_input"] = ticks()
     if S["card"]:
         if kind == "K1":
             IO.play("click"); close_card("ok")
@@ -369,7 +861,7 @@ def handle_event(kind, what):
             IO.play("snooze"); close_card("snooze")
         return
     if kind == "JOY" and what in ("left", "right"):
-        S["page"] = (S["page"] + (1 if what == "right" else -1)) % len(PAGES)
+        S["page"] = (S["page"] + (1 if what == "right" else -1)) % len(pages())
         S["redraw"] = True
         IO.play("click")
         return
@@ -387,6 +879,7 @@ def handle_event(kind, what):
         publish(T_EVENT, "joy_{}_hold".format(what))
 
 # ---------------- boot ----------------
+hist_load()
 L.init()
 IO.rgb(0, 0, 0)
 boot_screen("connecting Wi-Fi...", WIFI_SSID)
@@ -415,6 +908,8 @@ touching = False
 last_status = None
 last_gc = ticks()
 last_time_sync = ticks()
+last_hist_check = ticks()
+last_hist_save = ticks()
 
 while True:
     feed()
@@ -453,6 +948,21 @@ while True:
         if S["dnd_dirty"]:
             publish(T_DND_STATE, "ON" if S["dnd"] else "OFF", True)
             S["dnd_dirty"] = False
+        if S["cycle_dirty"]:
+            publish(T_CYCLE_STATE, "ON" if S["cycle"] else "OFF", True)
+            S["cycle_dirty"] = False
+
+    # --- auto cycle ---
+    if S["cycle"] and not S["card"] and not S["redraw"] \
+            and since(S["last_input"]) > CYCLE_PAUSE_S * 1000 \
+            and since(S["last_flip"]) > CYCLE_S * 1000:
+        p = pages()
+        for _ in range(len(p)):
+            S["page"] = (S["page"] + 1) % len(p)
+            if p[S["page"]] not in CYCLE_SKIP:
+                break
+        S["redraw"] = True
+        S["last_flip"] = ticks()
 
     # --- inputs ---
     for kind, what in IO.events():
@@ -462,8 +972,14 @@ while True:
     if isinstance(p, tuple):
         if not touching:
             touching = True
+            S["last_input"] = ticks()
             if S["card"]:
                 IO.play("click"); close_card("ok")
+            elif p[0] > L.W * 2 // 3 or p[0] < L.W // 3:
+                step = 1 if p[0] > L.W // 2 else -1
+                S["page"] = (S["page"] + step) % len(pages())
+                S["redraw"] = True
+                IO.play("click")
     elif p == "up":
         touching = False
 
@@ -476,14 +992,35 @@ while True:
     if S["redraw"]:
         redraw()
     elif not S["card"]:
-        if S["air_dirty"] and S["page"] == 0:
+        name = page_name()
+        if S["air_dirty"] and name == "Air":
             draw_air_values(); S["air_dirty"] = False
+        if S["garden_dirty"]:
+            if is_garden(name):
+                draw_header(); draw_garden(name)
+            S["garden_dirty"] = False
+        if S["weather_dirty"]:
+            if name == "Weather":
+                draw_weather()
+            S["weather_dirty"] = False
         status = (S["wifi"], S["mqtt"], S["dnd"])
         if status != last_status:
             draw_status(); last_status = status
         m = local_time()[4]
         if m != last_minute:
             draw_clock(); last_minute = m
+
+    # --- garden history + reminders ---
+    if since(last_hist_check) > 10_000:
+        last_hist_check = ticks()
+        if hist_sample():
+            S["garden_dirty"] = True
+        if wind_sample():
+            S["weather_dirty"] = True
+        if S["garden"]:
+            dry_reminder()
+        if since(last_hist_save) > HIST_SAVE_MIN * 60_000:
+            hist_save(); last_hist_save = ticks()
 
     # --- daily NTP resync ---
     if S["wifi"] and since(last_time_sync) > 24 * 3600_000:

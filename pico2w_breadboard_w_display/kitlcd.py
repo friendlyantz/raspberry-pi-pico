@@ -76,6 +76,8 @@ def fill(color):
 
 def text(s, x, y, fg=WHITE, bg=BLACK, scale=2):
     """8x8 built-in font, scaled. Returns the width in pixels."""
+    if not s:
+        return 0
     w = len(s) * 8
     src = bytearray(w * 16)
     fb = framebuf.FrameBuffer(src, w, 8, framebuf.RGB565)
