@@ -1,0 +1,108 @@
+alias: Pico kit - weather summary
+description: >-
+  Publishes BOM St Kilda weather (now, UV, today, 5-day forecast, warnings) plus the hourly
+  wind forecast for the next 24 h (in knots) to the Pico desk kit (retained, picokit/weather).
+mode: restart
+variables:
+  # Hourly forecast entity. Your system: weather.bom_hourly (BOM hourly), weather.forecast (Met.no).
+  # Takes the first one in this list that exists and supports hourly forecasts; never a missing
+  # entity, because a "did not match any entities" error stops the automation before it publishes.
+  hourly_entity: >-
+    {%- set ns = namespace(e='') -%}
+    {%- for e in ['weather.bom_hourly', 'weather.forecast'] -%}
+      {%- if not ns.e and ((state_attr(e, 'supported_features') | int(0)) | bitwise_and(2)) > 0 -%}
+        {%- set ns.e = e -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.e or 'weather.bom_hourly' }}
+  fc_wind_per_knot: 1.852                  # hourly forecast wind is in km/h (use 1 if HA shows knots)
+triggers:
+  - trigger: time_pattern
+    minutes: "/5"
+  - trigger: homeassistant
+    event: start
+  - trigger: state
+    entity_id:
+      - sensor.st_kilda_temp
+      - sensor.stk_warn_warnings
+      - sensor.stk_short_text_0
+actions:
+  - delay:
+      seconds: 3
+  - action: weather.get_forecasts
+    target:
+      entity_id: "{{ hourly_entity }}"
+    data:
+      type: hourly
+    response_variable: fc
+    continue_on_error: true
+  - action: mqtt.publish
+    data:
+      topic: picokit/weather
+      retain: true
+      payload: >-
+        {%- macro s(e) -%}{%- set x = states(e) -%}{{ '' if x in ['unknown', 'unavailable', 'none'] else x }}{%- endmacro -%}
+        {%- macro n(e, d=0) -%}{%- set x = states(e) | float(none) -%}{{ '' if x is none else (x | round(d) | int if d == 0 else x | round(d)) }}{%- endmacro -%}
+        {%- macro kn(base) -%}
+          {%- set k = states('sensor.st_kilda_' ~ base ~ '_speed_knot') | float(none) -%}
+          {%- if k is none -%}
+            {%- set km = states('sensor.st_kilda_' ~ base ~ '_speed_kilometre') | float(none) -%}
+            {%- set k = (km / 1.852) if km is not none else none -%}
+          {%- endif -%}
+          {{ '' if k is none else k | round(0) | int }}
+        {%- endmacro -%}
+        {%- set days = namespace(l=[]) -%}
+        {%- for i in range(1, 6) -%}
+          {%- set days.l = days.l + [[ (now() + timedelta(days=i)).strftime('%a'),
+                n('sensor.stk_temp_max_' ~ i), n('sensor.stk_temp_min_' ~ i),
+                n('sensor.stk_rain_chance_' ~ i), s('sensor.stk_icon_descriptor_' ~ i) ]] -%}
+        {%- endfor -%}
+        {%- set hourly = fc[hourly_entity].forecast
+              if (fc is defined and fc and hourly_entity in fc) else [] -%}
+        {%- set wf = namespace(l=[]) -%}
+        {#- BOM hourly times can have no timezone. Work in timestamps; if they are naive, check
+            whether local or UTC puts the first forecast hour nearer to now, and shift accordingly. -#}
+        {%- set now_ts = as_timestamp(now()) -%}
+        {%- set first = (hourly[0].datetime | string) if hourly else '' -%}
+        {%- set t_loc = as_timestamp(first, none) -%}
+        {%- set t_utc = as_timestamp(first ~ '+00:00', none) -%}
+        {%- set shift = (t_utc - t_loc) if (t_loc is not none and t_utc is not none
+              and (t_utc - now_ts) | abs < (t_loc - now_ts) | abs) else 0 -%}
+        {%- for f in hourly[:60] -%}
+          {%- set ts = as_timestamp(f.datetime | string, none) -%}
+          {%- set h = (((ts + shift - now_ts) / 3600) | round(1)) if ts is not none else 99 -%}
+          {%- if -1 <= h <= 24.5 and wf.l | length < 27 -%}
+            {%- set wf.l = wf.l + [[ h,
+                  ((f.wind_speed | float(0)) / fc_wind_per_knot) | round(0) | int,
+                  ((f.wind_gust_speed | float(-1)) / fc_wind_per_knot) | round(0) | int
+                     if f.wind_gust_speed is defined and f.wind_gust_speed is not none else -1,
+                  f.wind_bearing if f.wind_bearing is defined and f.wind_bearing is not none else '' ]] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set rise = state_attr('sun.sun', 'next_rising') -%}
+        {%- set sett = state_attr('sun.sun', 'next_setting') -%}
+        {{ {
+          'now': {
+            't': n('sensor.st_kilda_temp', 1),
+            'fl': n('sensor.st_kilda_temp_feels_like', 1),
+            'rh': n('sensor.st_kilda_humidity'),
+            'ws': kn('wind'),
+            'wg': kn('gust'),
+            'wd': s('sensor.st_kilda_wind_direction'),
+            'rain': n('sensor.st_kilda_rain_since_9am', 1),
+            'uv': n('sensor.arpansa_melbourne_uv_index', 1) },
+          'today': {
+            'max': n('sensor.stk_temp_max_0'),
+            'min': n('sensor.stk_temp_min_0'),
+            'pop': n('sensor.stk_rain_chance_0'),
+            'amt': s('sensor.stk_rain_amount_range_0'),
+            'txt': s('sensor.stk_short_text_0'),
+            'uvmax': n('sensor.stk_uv_max_index_0'),
+            'fire': s('sensor.stk_fire_danger_0') },
+          'days': days.l,
+          'wf': wf.l,
+          'wf_src': hourly_entity ~ ('' if hourly else ' (no data)'),
+          'warn': s('sensor.stk_warn_warnings'),
+          'sun': [ (rise | as_datetime | as_local).strftime('%H:%M') if rise else '',
+                   (sett | as_datetime | as_local).strftime('%H:%M') if sett else '' ]
+        } | to_json }}
