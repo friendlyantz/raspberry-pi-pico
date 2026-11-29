@@ -11,8 +11,8 @@
 #   - Garden pages (one per area, e.g. Balcony / Kitchen / Living): soil moisture tiles from the
 #     retained JSON that HA publishes to picokit/garden. Each tile: soil %, battery (incl.
 #     "100%?" when a just-low battery suddenly reports full without a recorded replacement)
-#     and a 7-day sparkline (one sample per 2 h, day markers) recorded on the Pico itself
-#     and saved to flash.
+#     and a 7-day sparkline (one point per 2 h, day markers; the newest point follows the live
+#     reading) recorded on the Pico itself and saved to flash.
 #     Balcony plants dropping below the watering threshold raise a warn card, repeated every
 #     6 h while still dry; newly low garden batteries raise an info card.
 #   - Weather page: BOM St Kilda now, big UV block, today, 5-day strip, warnings and a wind graph
@@ -23,6 +23,10 @@
 #   - Joystick left/right = change page. When no card is shown:
 #       K1 short / K1 long / K2 short / joystick up/down (+hold) are sent to HA as triggers
 #       K2 long = toggle Do-not-disturb locally
+#   - Silence: Do-not-disturb (HA switch or K2 long) and quiet hours mute EVERY sound (alerts,
+#     reminders, clicks) and switch the RGB LED off; cards still show. Quiet hours are set from
+#     HA (switch "Quiet hours" + texts "Quiet hours start/end", HH:MM) and saved on the Pico, so
+#     they keep working when HA is down. Binary sensor "Silent" shows the current state.
 
 import time, json, gc, network, machine
 from umqtt.simple import MQTTClient
@@ -38,6 +42,8 @@ DST_RULE = "AU"            # "AU" (1st Sun Oct..1st Sun Apr, VIC/NSW/ACT/TAS), "
 TOPIC_CO2, TOPIC_TEMP, TOPIC_RH = "CO2", "sensirion_temperature", "sensirion_humidity"
 CO2_WARN, CO2_ALERT = 800, 1200
 SNOOZE_MIN = 30
+QUIET_DEFAULT = {"on": True, "start": "22:00", "end": "07:30"}   # until HA sets them
+CFG_FILE = "kit_settings.json"     # quiet-hours settings received from HA, kept across reboots
 ALERT_REPEAT_MIN = 5       # re-beep unacknowledged "alert" cards
 HISTORY = 6
 RGB_DIM = 6                # brightness of the idle CO2 colour on the RGB LED (0 = off)
@@ -69,6 +75,10 @@ T_HA_STATUS = "homeassistant/status"
 T_GARDEN = T + "/garden"
 T_WEATHER = T + "/weather"
 T_CYCLE_SET, T_CYCLE_STATE = T + "/cycle/set", T + "/cycle/state"
+T_QON_SET, T_QON_STATE = T + "/quiet/enabled/set", T + "/quiet/enabled/state"
+T_QSTART_SET, T_QSTART_STATE = T + "/quiet/start/set", T + "/quiet/start/state"
+T_QEND_SET, T_QEND_STATE = T + "/quiet/end/set", T + "/quiet/end/state"
+T_SILENT = T + "/silent"
 
 # ---------------- colours ----------------
 rgb = L.rgb
@@ -90,7 +100,36 @@ S = {
     "lowset": None, "dry_alert_t": 0,
     "weather": None, "weather_dirty": False,
     "cycle": True, "cycle_dirty": True, "last_input": -10_000_000, "last_flip": 0,
+    "q_dirty": True,
 }
+
+# ---------------- quiet-hours settings (from HA, saved on the Pico) ----------------
+Q = dict(QUIET_DEFAULT)
+
+def cfg_load():
+    try:
+        with open(CFG_FILE) as f:
+            d = json.load(f)
+        for k in ("on", "start", "end"):
+            if k in d:
+                Q[k] = d[k]
+        print("quiet hours:", Q)
+    except Exception:
+        pass
+
+def cfg_save():
+    try:
+        with open(CFG_FILE, "w") as f:
+            json.dump(Q, f)
+    except Exception as e:
+        print("settings save failed:", e)
+
+def valid_hm(v):
+    try:
+        h, m = v.split(":")
+        return len(v) == 5 and 0 <= int(h) < 24 and 0 <= int(m) < 60
+    except Exception:
+        return False
 
 # ---------------- garden history (kept on the Pico, saved to flash) ----------------
 H = {"slot": None, "h": {}, "low": {}}   # h: name -> list of soil % (-1 = none); low: name -> epoch
@@ -137,6 +176,18 @@ def hist_sample():
         H["h"][name] = lst[-HIST_LEN:]
     H["slot"] = slot
     return True
+
+def hist_live(d):
+    """Newest history point = latest fresh reading, so a watering shows on the graph at once.
+    The point is fixed when the next 2-h slot starts (hist_sample)."""
+    if H["slot"] is None:
+        return
+    for area, items in d["groups"]:
+        for it in items:
+            name, m, age = it[0], it[1], it[3]
+            lst = H["h"].get(name)
+            if lst and m >= 0 and 0 <= age <= STALE_MIN:
+                lst[-1] = m
 
 def pages():
     out = []
@@ -190,8 +241,46 @@ def co2_colour(v):
         return GREY
     return C_GOOD if v < CO2_WARN else C_WARN if v < CO2_ALERT else C_BAD
 
+def _mins(hm):
+    h, m = hm.split(":")
+    return int(h) * 60 + int(m)
+
+_quiet = [None, False]                   # cached per minute: [minute, result]
+
+def quiet_now():
+    if not Q["on"]:
+        return False
+    minute = time.time() // 60
+    if _quiet[0] != minute:
+        lt = local_time()
+        if lt[0] < 2024:                 # clock not set yet
+            return False
+        now, a, b = lt[3] * 60 + lt[4], _mins(Q["start"]), _mins(Q["end"])
+        _quiet[0] = minute
+        if a == b:
+            _quiet[1] = False            # empty window
+        else:
+            _quiet[1] = a <= now < b if a < b else (now >= a or now < b)   # may cross midnight
+    return _quiet[1]
+
+def set_quiet(key, value):
+    if Q.get(key) == value:              # retained repeat after a reconnect: no flash write
+        return
+    Q[key] = value
+    _quiet[0] = None                     # re-evaluate now
+    cfg_save()
+    S["q_dirty"] = True
+
+def silent():
+    return S["dnd"] or quiet_now()
+
+def play(name):
+    # every sound goes through here: nothing plays in Do-not-disturb or quiet hours
+    if not silent():
+        IO.play(name)
+
 def sounds_allowed():
-    if S["dnd"]:
+    if silent():
         return False
     if S["snooze_start"] is not None:
         if since(S["snooze_start"]) < SNOOZE_MIN * 60_000:
@@ -249,7 +338,7 @@ def draw_status():
     # small connection dot + DND marker, left of the clock
     col = C_GOOD if S["mqtt"] else (C_WARN if S["wifi"] else C_BAD)
     L.fill_rect(L.W - 118, 13, 10, 10, col)
-    L.text("DND" if S["dnd"] else "   ", L.W - 172, 10, C_WARN, HDR_BG, 2)
+    L.text("DND" if silent() else "   ", L.W - 172, 10, C_WARN, HDR_BG, 2)
 
 def draw_clock():
     L.text(hhmm(), L.W - 90, 10, WHITE, HDR_BG, 2)
@@ -437,6 +526,7 @@ def on_garden(payload):
     S["dry"] = dry
     S["lowset"] = lowset
     S["garden"] = d
+    hist_live(d)
     S["garden_dirty"] = True
     if first:
         S["dry_alert_t"] = ticks()     # after boot: no burst of cards, reminders still apply
@@ -695,9 +785,9 @@ def boot_screen(*lines):
         y += 30
 
 def update_rgb():
-    if S["card"] and not S["dnd"]:
+    if S["card"] and not silent():
         IO.rgb(*CARD_RGB.get(S["card"]["level"], (0, 0, 30)))
-    elif S["dnd"] or S["co2"] is None or RGB_DIM == 0:
+    elif silent() or S["co2"] is None or RGB_DIM == 0:
         IO.rgb(0, 0, 0)
     else:
         v, d = S["co2"], RGB_DIM
@@ -723,7 +813,7 @@ def new_notification(payload):
     S["redraw"] = True
     S["last_alert_beep"] = ticks()
     if sounds_allowed() and d.get("sound", True):
-        IO.play(CARD_SOUND[n["level"]])
+        play(CARD_SOUND[n["level"]])
     IO.led1(True)
     update_rgb()
 
@@ -745,6 +835,15 @@ def on_msg(topic, msg):
         on_garden(msg)
     elif topic == T_WEATHER:
         on_weather(msg)
+    elif topic == T_QON_SET:
+        set_quiet("on", msg.upper() in ("ON", "1", "TRUE"))
+    elif topic in (T_QSTART_SET, T_QEND_SET):
+        key = "start" if topic == T_QSTART_SET else "end"
+        if valid_hm(msg.strip()):
+            set_quiet(key, msg.strip())
+        else:
+            print("ignored quiet-hours time:", msg)
+            S["q_dirty"] = True          # re-publish the valid value so HA shows it again
     elif topic == T_CYCLE_SET:
         S["cycle"] = msg.upper() in ("ON", "1", "TRUE")
         S["cycle_dirty"] = True
@@ -801,6 +900,20 @@ def send_discovery():
           "state_topic": T_CYCLE_STATE, "availability_topic": T_AVAIL, "retain": True,
           "icon": "mdi:autorenew", "device": DEVICE}
     publish("homeassistant/switch/{}/cycle/config".format(DEVICE_ID), json.dumps(cy), True)
+    qs = {"name": "Quiet hours", "unique_id": DEVICE_ID + "_quiet", "command_topic": T_QON_SET,
+          "state_topic": T_QON_STATE, "availability_topic": T_AVAIL, "retain": True,
+          "icon": "mdi:sleep", "device": DEVICE}
+    publish("homeassistant/switch/{}/quiet/config".format(DEVICE_ID), json.dumps(qs), True)
+    for key, label, cmd, st, icon in (("start", "Quiet hours start", T_QSTART_SET, T_QSTART_STATE, "mdi:clock-start"),
+                                      ("end", "Quiet hours end", T_QEND_SET, T_QEND_STATE, "mdi:clock-end")):
+        tx = {"name": label, "unique_id": "{}_quiet_{}".format(DEVICE_ID, key), "command_topic": cmd,
+              "state_topic": st, "availability_topic": T_AVAIL, "retain": True, "min": 5, "max": 5,
+              "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "icon": icon, "device": DEVICE}
+        publish("homeassistant/text/{}/quiet_{}/config".format(DEVICE_ID, key), json.dumps(tx), True)
+    sl = {"name": "Silent", "unique_id": DEVICE_ID + "_silent", "state_topic": T_SILENT,
+          "availability_topic": T_AVAIL, "payload_on": "ON", "payload_off": "OFF",
+          "icon": "mdi:volume-off", "device": DEVICE}
+    publish("homeassistant/binary_sensor/{}/silent/config".format(DEVICE_ID), json.dumps(sl), True)
     for payload, typ, sub in TRIGGERS:
         cfg = {"automation_type": "trigger", "topic": T_EVENT, "payload": payload,
                "type": typ, "subtype": sub, "device": DEVICE}
@@ -820,13 +933,14 @@ def mqtt_connect():
         feed()
         client.connect()
         for t in (T_NOTIFY, T_DND_SET, T_CYCLE_SET, T_HA_STATUS, T_GARDEN, T_WEATHER,
-                  TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
+                  T_QON_SET, T_QSTART_SET, T_QEND_SET, TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
             client.subscribe(t)
         S["mqtt"] = True
         publish(T_AVAIL, "online", True)
         S["disc_dirty"] = True
         S["dnd_dirty"] = True
         S["cycle_dirty"] = True
+        S["q_dirty"] = True
         print("MQTT connected")
     except Exception as e:
         print("MQTT connect failed:", e)
@@ -855,31 +969,33 @@ def handle_event(kind, what):
     S["last_input"] = ticks()
     if S["card"]:
         if kind == "K1":
-            IO.play("click"); close_card("ok")
+            play("click"); close_card("ok")
         elif kind == "K2":
             S["snooze_start"] = ticks()
-            IO.play("snooze"); close_card("snooze")
+            play("snooze"); close_card("snooze")
         return
     if kind == "JOY" and what in ("left", "right"):
         S["page"] = (S["page"] + (1 if what == "right" else -1)) % len(pages())
         S["redraw"] = True
-        IO.play("click")
+        play("click")
         return
     if kind == "K2" and what == "long":
         S["dnd"] = not S["dnd"]
         S["dnd_dirty"] = True; S["redraw"] = True
-        IO.play("snooze" if S["dnd"] else "ok")
+        if not S["dnd"]:
+            play("ok")                     # confirm leaving DND (silent if still in quiet hours)
         update_rgb()
         return
     if kind in ("K1", "K2"):
-        publish(T_EVENT, "{}_{}".format(kind, what)); IO.play("click")
+        publish(T_EVENT, "{}_{}".format(kind, what)); play("click")
     elif kind == "JOY" and what in ("up", "down"):
-        publish(T_EVENT, "joy_" + what); IO.play("click")
+        publish(T_EVENT, "joy_" + what); play("click")
     elif kind == "JOY_HOLD" and what in ("up", "down"):
         publish(T_EVENT, "joy_{}_hold".format(what))
 
 # ---------------- boot ----------------
 hist_load()
+cfg_load()
 L.init()
 IO.rgb(0, 0, 0)
 boot_screen("connecting Wi-Fi...", WIFI_SSID)
@@ -910,6 +1026,7 @@ last_gc = ticks()
 last_time_sync = ticks()
 last_hist_check = ticks()
 last_hist_save = ticks()
+last_quiet = None
 
 while True:
     feed()
@@ -951,6 +1068,12 @@ while True:
         if S["cycle_dirty"]:
             publish(T_CYCLE_STATE, "ON" if S["cycle"] else "OFF", True)
             S["cycle_dirty"] = False
+        if S["q_dirty"]:
+            publish(T_QON_STATE, "ON" if Q["on"] else "OFF", True)
+            publish(T_QSTART_STATE, Q["start"], True)
+            publish(T_QEND_STATE, Q["end"], True)
+            publish(T_SILENT, "ON" if silent() else "OFF", True)
+            S["q_dirty"] = False
 
     # --- auto cycle ---
     if S["cycle"] and not S["card"] and not S["redraw"] \
@@ -974,19 +1097,27 @@ while True:
             touching = True
             S["last_input"] = ticks()
             if S["card"]:
-                IO.play("click"); close_card("ok")
+                play("click"); close_card("ok")
             elif p[0] > L.W * 2 // 3 or p[0] < L.W // 3:
                 step = 1 if p[0] > L.W // 2 else -1
                 S["page"] = (S["page"] + step) % len(pages())
                 S["redraw"] = True
-                IO.play("click")
+                play("click")
     elif p == "up":
         touching = False
 
     # --- reminders ---
     if S["card"] and S["card"]["level"] == "alert" and sounds_allowed() \
             and since(S["last_alert_beep"]) > ALERT_REPEAT_MIN * 60_000:
-        IO.play("alert"); S["last_alert_beep"] = ticks()
+        play("alert"); S["last_alert_beep"] = ticks()
+
+    # --- quiet hours start/end: LED off/on, header marker ---
+    q = silent()
+    if q != last_quiet:
+        last_quiet = q
+        update_rgb()
+        publish(T_SILENT, "ON" if q else "OFF", True)
+        print("quiet" if q else "sound on")
 
     # --- drawing ---
     if S["redraw"]:
@@ -1003,7 +1134,7 @@ while True:
             if name == "Weather":
                 draw_weather()
             S["weather_dirty"] = False
-        status = (S["wifi"], S["mqtt"], S["dnd"])
+        status = (S["wifi"], S["mqtt"], silent())
         if status != last_status:
             draw_status(); last_status = status
         m = local_time()[4]
