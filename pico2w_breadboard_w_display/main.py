@@ -4,7 +4,9 @@
 # What it does (v1):
 #   - Boot screens, Wi-Fi + MQTT with auto-reconnect, availability (LWT), optional watchdog
 #   - HA auto-discovery: "Do not disturb" switch + device triggers for buttons/joystick
-#   - Air page: CO2 / temperature / humidity straight from the old sensor's MQTT topics
+#   - Air page: CO2 / temperature / humidity straight from the old sensor's MQTT topics, plus a
+#     24 h CO2 graph (5-min averages recorded on the Pico, saved to flash every 15 min) with
+#     800 / 1200 ppm threshold lines and 24 h min / avg / max
 #   - Notification cards: HA publishes JSON to picokit/notify -> full-screen card, sound, RGB
 #       K1 (right) short or tap = OK,   K2 (left) short = snooze sounds 30 min
 #   - Notifications page: last 6 notifications
@@ -66,6 +68,10 @@ WIND_PAST_H = 6            # hours of observed wind kept for the graph
 WIND_FUTURE_H = 24         # hours of forecast shown
 WIND_SAMPLE_S = 15 * 60    # observed wind sample interval
 WIND_FILE = "wind_hist.json"   # observed wind, saved after every sample (survives reboots)
+CO2_HIST_H = 24            # hours of CO2 shown on the Air page graph
+CO2_SAMPLE_S = 5 * 60      # one averaged point per 5 min (24 h = 288 points, ~5 KB file)
+CO2_SAVE_MIN = 15          # write CO2 history to flash this often (lose at most this on reboot)
+CO2_FILE = "co2_hist.json"
 
 T = DEVICE_ID
 T_AVAIL = T + "/status"
@@ -101,7 +107,7 @@ S = {
     "lowset": None, "dry_alert_t": 0,
     "weather": None, "weather_dirty": False,
     "cycle": True, "cycle_dirty": True, "last_input": -10_000_000, "last_flip": 0,
-    "q_dirty": True,
+    "q_dirty": True, "co2_graph_dirty": False, "co2_unsaved": False,
 }
 
 # ---------------- quiet-hours settings (from HA, saved on the Pico) ----------------
@@ -360,18 +366,124 @@ def draw_footer(left, right, bg=DARK):
     L.text(left, 8, L.H - 22, GREY if bg == DARK else WHITE, bg, 2)
     L.text(right, L.W - 8 - len(right) * 16, L.H - 22, GREY if bg == DARK else WHITE, bg, 2)
 
+# --- CO2 history: list of (epoch, ppm) 5-min averages, saved to flash ---
+CO2H = []
+_co2_acc = [None, 0, 0]          # [slot, sum, count] of the slot being averaged
+
+def co2_load():
+    try:
+        with open(CO2_FILE) as f:
+            for e, v in json.load(f):
+                CO2H.append((e, v))
+        print("CO2 history loaded:", len(CO2H), "points")
+    except Exception as e:
+        print("no CO2 history yet:", e)
+
+def co2_save():
+    try:
+        with open(CO2_FILE, "w") as f:
+            json.dump([list(p) for p in CO2H], f)
+        S["co2_unsaved"] = False
+    except Exception as e:
+        print("CO2 save failed:", e)
+
+def co2_add(v):
+    t = time.time()
+    if time.gmtime(t)[0] < 2024:          # clock not set yet
+        return
+    slot = t // CO2_SAMPLE_S
+    a = _co2_acc
+    if a[0] == slot:
+        a[1] += v; a[2] += 1
+        return
+    if a[0] is not None and a[2]:          # slot finished -> store its average
+        e = a[0] * CO2_SAMPLE_S + CO2_SAMPLE_S // 2
+        if CO2H and CO2H[-1][0] // CO2_SAMPLE_S == a[0]:
+            CO2H.pop()                     # same slot as a point loaded from flash
+        CO2H.append((e, int(a[1] / a[2] + 0.5)))
+        while CO2H and t - CO2H[0][0] > CO2_HIST_H * 3600 + CO2_SAMPLE_S:
+            CO2H.pop(0)
+        S["co2_graph_dirty"] = True; S["co2_unsaved"] = True
+    a[0], a[1], a[2] = slot, v, 1
+
+def _dash_h(x0, y, w, col):
+    for x in range(x0, x0 + w, 6):
+        L.fill_rect(x, y, min(3, x0 + w - x), 1, col)
+
+def draw_co2_graph(x0, y0, w, h):
+    now = time.time()
+    span = CO2_HIST_H
+    pts = [((e - now) / 3600, v) for e, v in CO2H if (e - now) / 3600 >= -span]
+    if S["co2"] is not None:
+        pts.append((0, int(S["co2"])))     # live end of the line
+    vals = [v for t, v in pts]
+    lo = min([400] + vals) // 100 * 100
+    hi = max([1400] + [v + 100 for v in vals])
+    step = 200 if hi - lo <= 1200 else 400 if hi - lo <= 2400 else 1000
+    hi = (hi + step - 1) // step * step
+    def X(t):
+        return x0 + int((t + span) * (w - 1) / span)
+    def Y(v):
+        return y0 + h - 1 - int((min(max(v, lo), hi) - lo) * (h - 2) / (hi - lo))
+    # summary line above the graph
+    L.fill_rect(0, y0 - 14, L.W, 12, BLACK)
+    hv = [v for e, v in CO2H if now - e <= span * 3600]
+    if hv:
+        parts(x0, y0 - 13, [("{}h  ".format(span), GREY),
+              ("min ", GREY), (str(min(hv)), co2_colour(min(hv))),
+              ("  avg ", GREY), (str(sum(hv) // len(hv)), co2_colour(sum(hv) // len(hv))),
+              ("  max ", GREY), (str(max(hv)), co2_colour(max(hv)))], 1)
+    L.fill_rect(0, y0, x0, h + 12, BLACK)
+    L.fill_rect(x0, y0, w, h, SPARK_BG)
+    for k in range((lo // step + 1) * step, hi, step):    # grid + labels
+        L.fill_rect(x0, Y(k), w, 1, GRID)
+        L.text(str(k), x0 - 2 - len(str(k)) * 8, Y(k) - 3, GREY, BLACK, 1)
+    if lo < CO2_WARN < hi:
+        _dash_h(x0, Y(CO2_WARN), w, C_WARN)
+    if lo < CO2_ALERT < hi:
+        _dash_h(x0, Y(CO2_ALERT), w, C_BAD)
+    L.fill_rect(x0, y0 + h + 1, w, 10, BLACK)
+    for hh in range(-span, 1, 6):                         # time ticks
+        x = X(hh)
+        L.fill_rect(x, y0, 1, h, WHITE if hh == 0 else GRID)
+        lab = "now" if hh == 0 else "{:+d}h".format(hh)
+        lx = min(max(x - len(lab) * 4, x0), x0 + w - len(lab) * 8)
+        L.text(lab, lx, y0 + h + 2, WHITE if hh == 0 else GREY, BLACK, 1)
+    # line, 2 px thick, each segment coloured by its CO2 level; gaps (sensor/Pico off) left open
+    gap = 3 * CO2_SAMPLE_S / 3600
+    prev = None
+    for t, v in pts:
+        x, y = X(t), Y(v)
+        col = co2_colour(v)
+        if prev and t - prev[0] <= gap and x > prev[1]:
+            px, py = prev[1], prev[2]
+            ly = py
+            for xx in range(px + 1, x + 1):
+                yy = py + (y - py) * (xx - px) // (x - px)
+                L.fill_rect(xx, min(ly, yy), 1, abs(yy - ly) + 2, col)
+                ly = yy
+        else:
+            L.fill_rect(x, y, 1, 2, col)
+        prev = (t, x, y)
+    if len(CO2H) < 2:
+        L.text("history fills in", x0 + 6, y0 + 6, GREY, SPARK_BG, 1)
+
 def draw_air_values():
     v = S["co2"]
     col = co2_colour(v)
-    L.fill_rect(0, 50, L.W, 92, BLACK)
-    text_c("----" if v is None else str(int(v)), 56, col, BLACK, 10)
-    L.fill_rect(0, 150, L.W, 20, BLACK)
+    L.fill_rect(0, 38, L.W, 74, BLACK)
+    L.text("----" if v is None else str(int(v)), 14, 44, col, BLACK, 7)
     lvl = "" if v is None else ("good" if v < CO2_WARN else "ventilate soon" if v < CO2_ALERT else "OPEN A WINDOW")
-    text_c("ppm CO2  " + lvl, 150, col, BLACK, 2)
-    L.fill_rect(0, 200, L.W, 40, BLACK)
+    L.text("ppm CO2", 250, 44, GREY, BLACK, 2)
+    L.text(lvl, 250, 66, col, BLACK, 2)
     t = "--.-" if S["temp"] is None else "{:.1f}".format(S["temp"])
     h = "--" if S["rh"] is None else "{:.0f}".format(S["rh"])
-    text_c("{} C    {} %RH".format(t, h), 204, WHITE, BLACK, 3)
+    L.text("{} C  {} %RH".format(t, h), 250, 90, WHITE, BLACK, 2)
+
+def draw_air():
+    draw_air_values()
+    draw_co2_graph(40, 132, L.W - 48, 128)
+    S["co2_graph_dirty"] = False
 
 def draw_notifications():
     L.fill_rect(0, 36, L.W, L.H - 66, BLACK)
@@ -789,7 +901,7 @@ def redraw():
         name = page_name()
         if name == "Air":
             L.fill_rect(0, 36, L.W, L.H - 66, BLACK)
-            draw_air_values()
+            draw_air()
         elif name == "Notifications":
             draw_notifications()
         elif name == "Weather":
@@ -889,6 +1001,7 @@ def on_msg(topic, msg):
             S[key] = v
             S["air_dirty"] = True
             if key == "co2":
+                co2_add(v)
                 update_rgb()
 
 def publish(topic, msg, retain=False):
@@ -1023,6 +1136,7 @@ def handle_event(kind, what):
 hist_load()
 cfg_load()
 wind_load()
+co2_load()
 L.init()
 IO.rgb(0, 0, 0)
 boot_screen("connecting Wi-Fi...", WIFI_SSID)
@@ -1054,6 +1168,7 @@ last_time_sync = ticks()
 last_hist_check = ticks()
 last_hist_save = ticks()
 last_quiet = None
+last_co2_save = ticks()
 
 while True:
     feed()
@@ -1151,7 +1266,9 @@ while True:
         redraw()
     elif not S["card"]:
         name = page_name()
-        if S["air_dirty"] and name == "Air":
+        if name == "Air" and S["co2_graph_dirty"]:
+            draw_air(); S["air_dirty"] = False        # new 5-min point: values + graph
+        elif S["air_dirty"] and name == "Air":
             draw_air_values(); S["air_dirty"] = False
         if S["garden_dirty"]:
             if is_garden(name):
@@ -1179,6 +1296,8 @@ while True:
             dry_reminder()
         if since(last_hist_save) > HIST_SAVE_MIN * 60_000:
             hist_save(); last_hist_save = ticks()
+        if S["co2_unsaved"] and since(last_co2_save) > CO2_SAVE_MIN * 60_000:
+            co2_save(); last_co2_save = ticks()
 
     # --- daily NTP resync ---
     if S["wifi"] and since(last_time_sync) > 24 * 3600_000:
