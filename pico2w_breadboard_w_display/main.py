@@ -16,8 +16,8 @@
 #     Balcony plants dropping below the watering threshold raise a warn card, repeated every
 #     6 h while still dry; newly low garden batteries raise an info card.
 #   - Weather page: BOM St Kilda now, big UV block, today, 5-day strip, warnings and a wind graph
-#     in knots: last 6 h recorded on the Pico (every 15 min, RAM only) + next 24 h from the BOM
-#     hourly forecast. Data from the retained JSON that HA publishes to picokit/weather.
+#     in knots: last 6 h recorded on the Pico (every 15 min, saved to flash) + next 24 h from the
+#     BOM hourly forecast. Data from the retained JSON that HA publishes to picokit/weather.
 #   - Pages cycle automatically (CYCLE_S), pause for CYCLE_PAUSE_S after any input; HA switch
 #     "Auto cycle pages". Tap right third of the screen = next page, left third = previous.
 #   - Joystick left/right = change page. When no card is shown:
@@ -65,6 +65,7 @@ WEATHER_TITLE = "St Kilda"
 WIND_PAST_H = 6            # hours of observed wind kept for the graph
 WIND_FUTURE_H = 24         # hours of forecast shown
 WIND_SAMPLE_S = 15 * 60    # observed wind sample interval
+WIND_FILE = "wind_hist.json"   # observed wind, saved after every sample (survives reboots)
 
 T = DEVICE_ID
 T_AVAIL = T + "/status"
@@ -604,9 +605,29 @@ def parts(x, y, segs, scale, bg=BLACK):
             x += L.text(t, x, y, c, bg, scale)
     return x
 
-# --- observed wind history (RAM only): list of (epoch, speed_kn, gust_kn) ---
+# --- observed wind history: list of (epoch, speed_kn, gust_kn), saved to flash ---
 WIND = []
 _wind_slot = [None]
+
+def _wind_trim(t):
+    while WIND and t - WIND[0][0] > (WIND_PAST_H + 0.5) * 3600:
+        WIND.pop(0)
+
+def wind_load():
+    try:
+        with open(WIND_FILE) as f:
+            for e, sp, g in json.load(f):
+                WIND.append((e, sp, g))
+        print("wind history loaded:", len(WIND), "points")
+    except Exception as e:
+        print("no wind history yet:", e)
+
+def wind_save():
+    try:
+        with open(WIND_FILE, "w") as f:
+            json.dump([list(p) for p in WIND], f)
+    except Exception as e:
+        print("wind save failed:", e)
 
 def wind_sample():
     w = S["weather"]
@@ -620,9 +641,11 @@ def wind_sample():
     if sp is None:
         return False
     _wind_slot[0] = slot
+    _wind_trim(t)                          # also drops points that went stale while powered off
+    if WIND and WIND[-1][0] // WIND_SAMPLE_S == slot:
+        WIND.pop()                         # same slot as a point loaded from flash
     WIND.append((t, sp, _f(w["now"].get("wg"), -1)))
-    while WIND and t - WIND[0][0] > (WIND_PAST_H + 0.5) * 3600:
-        WIND.pop(0)
+    wind_save()
     return True
 
 def _polyline(pts, col, gap_h):
@@ -643,7 +666,7 @@ def _polyline(pts, col, gap_h):
             L.fill_rect(x, y, 1, 1, col)
         prev = (t, x, y)
 
-def draw_wind_graph(x0, y0, w, h, wf):
+def draw_wind_graph(x0, y0, w, h, wf, src=""):
     span = WIND_PAST_H + WIND_FUTURE_H
     now = time.time()
     past = [((e - now) / 3600, sp, g) for e, sp, g in WIND]
@@ -681,6 +704,9 @@ def draw_wind_graph(x0, y0, w, h, wf):
     _polyline([(t, X(t), Y(sp)) for t, sp, g, b in fut if sp >= 0], C_FC, 1.6)
     if not past:
         L.text("history fills in", x0 + 4, y0 + 4, GREY, SPARK_BG, 1)
+    if not fut:
+        msg = "no forecast" + (" from " + src if src else " - update HA automation")
+        L.text(msg[:(w - 8) // 8], X(0) + 6, y0 + h - 12, C_WARN, SPARK_BG, 1)
 
 def draw_uv_block(x, y, w, h, uv, uvmax):
     bg, fg, cat = uv_info(uv)
@@ -730,7 +756,7 @@ def draw_weather():
     L.fill_rect(0, 128, L.W, 16, BLACK)
     parts(8, 128, [("Wind ", GREY), (nw.get("wd") or "", WHITE), (" " + (nw.get("ws") or "--") + "kn", WHITE),
                    ("  gust " + nw["wg"] + "kn" if nw.get("wg") else "", C_OBS_G)], 2)
-    draw_wind_graph(26, 148, L.W - 32, 66, w.get("wf") or [])
+    draw_wind_graph(26, 148, L.W - 32, 66, w.get("wf") or [], w.get("wf_src") or "")
     parts(L.W - 6 - 15 * 8, 150, [("obs", C_OBS), (" / ", GREY), ("forecast", C_FC)], 1, SPARK_BG)
     # --- bottom: 5-day strip (y 230..286) ---
     days = w.get("days") or []
@@ -996,6 +1022,7 @@ def handle_event(kind, what):
 # ---------------- boot ----------------
 hist_load()
 cfg_load()
+wind_load()
 L.init()
 IO.rgb(0, 0, 0)
 boot_screen("connecting Wi-Fi...", WIFI_SSID)
