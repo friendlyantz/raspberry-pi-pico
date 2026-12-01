@@ -29,8 +29,12 @@
 #     reminders, clicks) and switch the RGB LED off; cards still show. Quiet hours are set from
 #     HA (switch "Quiet hours" + texts "Quiet hours start/end", HH:MM) and saved on the Pico, so
 #     they keep working when HA is down. Binary sensor "Silent" shows the current state.
+#   - Reliability: watchdog on (reboots a hung Pico after 8 s), errors in the main loop are caught,
+#     logged to crash.log on the Pico and reported to HA (diagnostic sensors: Uptime, Free memory,
+#     Last reset, Last error, Errors). Thonny Stop switches the watchdog off so you can work in
+#     Thonny; or hold K2 (left) while plugging in / resetting = safe mode, no watchdog.
 
-import time, json, gc, network, machine
+import time, json, gc, network, machine, sys, io, os
 from umqtt.simple import MQTTClient
 import kitlcd as L
 import kitio as IO
@@ -38,7 +42,10 @@ from secrets import WIFI_SSID, WIFI_PASSWORD, MQTT_BROKER, MQTT_PORT, MQTT_USERN
 
 # ---------------- settings ----------------
 DEVICE_ID = "picokit"
-WATCHDOG = False           # set True once things work (Thonny Stop then reboots it after 8 s!)
+WATCHDOG = True            # reboot after 8 s if the loop hangs (Thonny Stop turns it off; K2 at boot = off)
+LOG_FILE = "crash.log"     # last ~3 KB of caught errors (open it in Thonny's Files pane)
+REASON_FILE = "reset_reason.txt"   # why the script itself rebooted the Pico (read once at boot)
+DIAG_MIN = 5               # publish diagnostics to HA every 5 min
 TZ_OFFSET_H = 10           # standard-time offset from UTC (10 = AEST, Melbourne)
 DST_RULE = "AU"            # "AU" (1st Sun Oct..1st Sun Apr, VIC/NSW/ACT/TAS), "EU" or None
 TOPIC_CO2, TOPIC_TEMP, TOPIC_RH = "CO2", "sensirion_temperature", "sensirion_humidity"
@@ -86,6 +93,7 @@ T_QON_SET, T_QON_STATE = T + "/quiet/enabled/set", T + "/quiet/enabled/state"
 T_QSTART_SET, T_QSTART_STATE = T + "/quiet/start/set", T + "/quiet/start/state"
 T_QEND_SET, T_QEND_STATE = T + "/quiet/end/set", T + "/quiet/end/state"
 T_SILENT = T + "/silent"
+T_DIAG = T + "/diag"
 
 # ---------------- colours ----------------
 rgb = L.rgb
@@ -108,6 +116,7 @@ S = {
     "weather": None, "weather_dirty": False,
     "cycle": True, "cycle_dirty": True, "last_input": -10_000_000, "last_flip": 0,
     "q_dirty": True, "co2_graph_dirty": False, "co2_unsaved": False,
+    "errs": 0, "last_err": "", "touch_errs": 0, "reset": "",
 }
 
 # ---------------- quiet-hours settings (from HA, saved on the Pico) ----------------
@@ -962,6 +971,85 @@ def close_card(action):
     publish(T_EVENT, "notification_" + action)
     update_rgb()
 
+# ---------------- diagnostics ----------------
+BOOT_TICKS = time.ticks_ms()
+_uptime = [0, BOOT_TICKS]               # [ms counted, last ticks] - survives the 12-day ticks wrap
+_log_t = [None]
+
+def uptime_s():
+    now = time.ticks_ms()
+    _uptime[0] += time.ticks_diff(now, _uptime[1]); _uptime[1] = now
+    return _uptime[0] // 1000
+
+def reset_reason():
+    try:
+        with open(REASON_FILE) as f:
+            r = f.read().strip()
+        os.remove(REASON_FILE)
+        if r:
+            return r
+    except Exception:
+        pass
+    c = machine.reset_cause()
+    for name, label in (("PWRON_RESET", "power on"), ("WDT_RESET", "watchdog (hang)"),
+                        ("HARD_RESET", "reset button"), ("SOFT_RESET", "soft reset"),
+                        ("DEEPSLEEP_RESET", "deep sleep")):
+        if getattr(machine, name, None) == c:
+            return label
+    return "cause {}".format(c)
+
+def reboot(why):
+    print("rebooting:", why)
+    try:
+        with open(REASON_FILE, "w") as f:
+            f.write(why)
+    except Exception:
+        pass
+    time.sleep_ms(200)
+    machine.reset()
+
+def log_err(where, e):
+    buf = io.StringIO()
+    sys.print_exception(e, buf)
+    tb = buf.getvalue()
+    print("ERROR in", where); print(tb)
+    S["errs"] += 1
+    S["last_err"] = "{} {}: {}".format(hhmm(), where, repr(e))[:200]
+    if _log_t[0] is not None and since(_log_t[0]) < 60_000:
+        return                              # at most one flash write per minute
+    _log_t[0] = ticks()
+    try:
+        try:
+            with open(LOG_FILE) as f:
+                old = f.read()[-3000:]
+        except Exception:
+            old = ""
+        lt = local_time()
+        with open(LOG_FILE, "w") as f:
+            f.write(old + "\n--- {:04d}-{:02d}-{:02d} {:02d}:{:02d} up {:.1f} h, free {} KB, {} ---\n{}".format(
+                lt[0], lt[1], lt[2], lt[3], lt[4], uptime_s() / 3600, gc.mem_free() // 1024, where, tb))
+    except Exception as e2:
+        print("log write failed:", e2)
+
+def publish_diag():
+    gc.collect()
+    publish(T_DIAG, json.dumps({
+        "up": round(uptime_s() / 3600, 2), "mem": gc.mem_free() // 1024,
+        "reset": S["reset"], "err": S["last_err"] or "none",
+        "errs": S["errs"], "touch_errs": S["touch_errs"]}), True)
+
+def wdt_off():
+    # Thonny Stop: switch the hardware watchdog off so the Pico doesn't reboot under Thonny.
+    # Clears WATCHDOG CTRL.ENABLE (bit 30) via the atomic-clear alias (+0x3000).
+    if not wdt:
+        return
+    try:
+        base = 0x400D8000 if "RP2350" in os.uname().machine else 0x40058000
+        machine.mem32[base + 0x3000] = 1 << 30
+        print("watchdog off - safe to use Thonny")
+    except Exception as e:
+        print("could not stop watchdog (Pico reboots in 8 s):", e)
+
 # ---------------- MQTT ----------------
 client = None
 
@@ -1053,6 +1141,21 @@ def send_discovery():
           "availability_topic": T_AVAIL, "payload_on": "ON", "payload_off": "OFF",
           "icon": "mdi:volume-off", "device": DEVICE}
     publish("homeassistant/binary_sensor/{}/silent/config".format(DEVICE_ID), json.dumps(sl), True)
+    for key, label, tpl, unit, icon, dc in (
+            ("uptime", "Uptime", "{{ value_json.up }}", "h", "mdi:timer-outline", "duration"),
+            ("mem", "Free memory", "{{ value_json.mem }}", "KB", "mdi:memory", None),
+            ("reset", "Last reset", "{{ value_json.reset }}", None, "mdi:restart", None),
+            ("err", "Last error", "{{ value_json.err }}", None, "mdi:alert-circle-outline", None),
+            ("errs", "Errors since boot", "{{ value_json.errs }}", None, "mdi:counter", None)):
+        cfg = {"name": label, "unique_id": "{}_diag_{}".format(DEVICE_ID, key), "state_topic": T_DIAG,
+               "value_template": tpl, "availability_topic": T_AVAIL, "icon": icon,
+               "entity_category": "diagnostic", "device": DEVICE}
+        if unit:
+            cfg["unit_of_measurement"] = unit; cfg["state_class"] = "measurement"
+        if dc:
+            cfg["device_class"] = dc
+        publish("homeassistant/sensor/{}/diag_{}/config".format(DEVICE_ID, key), json.dumps(cfg), True)
+        feed()
     for payload, typ, sub in TRIGGERS:
         cfg = {"automation_type": "trigger", "topic": T_EVENT, "payload": payload,
                "type": typ, "subtype": sub, "device": DEVICE}
@@ -1070,7 +1173,10 @@ def mqtt_connect():
         client.set_last_will(T_AVAIL, "offline", retain=True)
         client.set_callback(on_msg)
         feed()
-        client.connect()
+        try:
+            client.connect(timeout=5)       # newer umqtt.simple: don't hang on a dead broker
+        except TypeError:
+            client.connect()                # older umqtt.simple without the timeout argument
         for t in (T_NOTIFY, T_DND_SET, T_CYCLE_SET, T_HA_STATUS, T_GARDEN, T_WEATHER,
                   T_QON_SET, T_QSTART_SET, T_QEND_SET, TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
             client.subscribe(t)
@@ -1080,6 +1186,7 @@ def mqtt_connect():
         S["dnd_dirty"] = True
         S["cycle_dirty"] = True
         S["q_dirty"] = True
+        S["diag_now"] = True
         print("MQTT connected")
     except Exception as e:
         print("MQTT connect failed:", e)
@@ -1097,7 +1204,8 @@ def wifi_start():
     wlan.connect(WIFI_SSID, WIFI_PASSWORD)
 
 # ---------------- watchdog ----------------
-wdt = machine.WDT(timeout=8000) if WATCHDOG else None
+SAFE_MODE = machine.Pin(15, machine.Pin.IN, machine.Pin.PULL_UP).value() == 0   # K2 held at boot
+wdt = machine.WDT(timeout=8000) if (WATCHDOG and not SAFE_MODE) else None
 
 def feed():
     if wdt:
@@ -1133,12 +1241,17 @@ def handle_event(kind, what):
         publish(T_EVENT, "joy_{}_hold".format(what))
 
 # ---------------- boot ----------------
+S["reset"] = reset_reason()
+print("start, last reset:", S["reset"], "| watchdog", "ON" if wdt else "OFF")
 hist_load()
 cfg_load()
 wind_load()
 co2_load()
 L.init()
 IO.rgb(0, 0, 0)
+if SAFE_MODE:
+    boot_screen("SAFE MODE", "watchdog off")
+    time.sleep_ms(1500)
 boot_screen("connecting Wi-Fi...", WIFI_SSID)
 wifi_start()
 t0 = ticks()
@@ -1148,7 +1261,7 @@ if wlan.isconnected():
     S["wifi"] = True
     ip = wlan.ifconfig()[0]
     boot_screen("Wi-Fi OK  " + ip, "syncing time...")
-    sync_time()
+    feed(); sync_time(); feed()
     boot_screen("Wi-Fi OK  " + ip, "connecting MQTT...")
     mqtt_connect()
     boot_screen("Wi-Fi OK  " + ip, "MQTT OK" if S["mqtt"] else "MQTT failed - will retry")
@@ -1168,141 +1281,164 @@ last_time_sync = ticks()
 last_hist_check = ticks()
 last_hist_save = ticks()
 last_quiet = None
+last_diag = ticks()
+err_win, err_n = ticks(), 0
+S["diag_now"] = True
 last_co2_save = ticks()
 
 while True:
-    feed()
-    IO.tick()
+    try:
+        feed()
+        IO.tick()
 
-    # --- network ---
-    S["wifi"] = wlan.isconnected()
-    if not S["wifi"]:
-        S["mqtt"] = False
-    if S["wifi"] and S["mqtt"]:
-        last_online = ticks()
-        try:
-            client.check_msg()
-            if since(last_ping) > 30_000:
-                client.ping(); last_ping = ticks()
-        except Exception as e:
-            print("MQTT lost:", e)
-            S["mqtt"] = False
-    elif time.ticks_diff(ticks(), next_net_try) >= 0:
-        next_net_try = time.ticks_add(ticks(), 15_000)
+        # --- network ---
+        S["wifi"] = wlan.isconnected()
         if not S["wifi"]:
-            print("Wi-Fi reconnect")
+            S["mqtt"] = False
+        if S["wifi"] and S["mqtt"]:
+            last_online = ticks()
             try:
-                wlan.disconnect()
-            except Exception:
-                pass
-            wifi_start()
-        else:
-            mqtt_connect()
-    if since(last_online) > 10 * 60_000:
-        print("offline 10 min, resetting"); machine.reset()
+                client.check_msg()
+                if since(last_ping) > 30_000:
+                    client.ping(); last_ping = ticks()
+            except Exception as e:
+                print("MQTT lost:", e)
+                S["mqtt"] = False
+        elif time.ticks_diff(ticks(), next_net_try) >= 0:
+            next_net_try = time.ticks_add(ticks(), 15_000)
+            if not S["wifi"]:
+                print("Wi-Fi reconnect")
+                try:
+                    wlan.disconnect()
+                except Exception:
+                    pass
+                wifi_start()
+            else:
+                mqtt_connect()
+        if since(last_online) > 10 * 60_000:
+            reboot("offline 10 min")
 
-    if S["mqtt"]:
-        if S["disc_dirty"]:
-            send_discovery()
-        if S["dnd_dirty"]:
-            publish(T_DND_STATE, "ON" if S["dnd"] else "OFF", True)
-            S["dnd_dirty"] = False
-        if S["cycle_dirty"]:
-            publish(T_CYCLE_STATE, "ON" if S["cycle"] else "OFF", True)
-            S["cycle_dirty"] = False
-        if S["q_dirty"]:
-            publish(T_QON_STATE, "ON" if Q["on"] else "OFF", True)
-            publish(T_QSTART_STATE, Q["start"], True)
-            publish(T_QEND_STATE, Q["end"], True)
-            publish(T_SILENT, "ON" if silent() else "OFF", True)
-            S["q_dirty"] = False
+        if S["mqtt"]:
+            if S["disc_dirty"]:
+                send_discovery()
+            if S["dnd_dirty"]:
+                publish(T_DND_STATE, "ON" if S["dnd"] else "OFF", True)
+                S["dnd_dirty"] = False
+            if S["cycle_dirty"]:
+                publish(T_CYCLE_STATE, "ON" if S["cycle"] else "OFF", True)
+                S["cycle_dirty"] = False
+            if S["q_dirty"]:
+                publish(T_QON_STATE, "ON" if Q["on"] else "OFF", True)
+                publish(T_QSTART_STATE, Q["start"], True)
+                publish(T_QEND_STATE, Q["end"], True)
+                publish(T_SILENT, "ON" if silent() else "OFF", True)
+                S["q_dirty"] = False
 
-    # --- auto cycle ---
-    if S["cycle"] and not S["card"] and not S["redraw"] \
-            and since(S["last_input"]) > CYCLE_PAUSE_S * 1000 \
-            and since(S["last_flip"]) > CYCLE_S * 1000:
-        p = pages()
-        for _ in range(len(p)):
-            S["page"] = (S["page"] + 1) % len(p)
-            if p[S["page"]] not in CYCLE_SKIP:
-                break
-        S["redraw"] = True
-        S["last_flip"] = ticks()
+        # --- auto cycle ---
+        if S["cycle"] and not S["card"] and not S["redraw"] \
+                and since(S["last_input"]) > CYCLE_PAUSE_S * 1000 \
+                and since(S["last_flip"]) > CYCLE_S * 1000:
+            p = pages()
+            for _ in range(len(p)):
+                S["page"] = (S["page"] + 1) % len(p)
+                if p[S["page"]] not in CYCLE_SKIP:
+                    break
+            S["redraw"] = True
+            S["last_flip"] = ticks()
 
-    # --- inputs ---
-    for kind, what in IO.events():
-        handle_event(kind, what)
+        # --- inputs ---
+        for kind, what in IO.events():
+            handle_event(kind, what)
 
-    p = L.touch()
-    if isinstance(p, tuple):
-        if not touching:
-            touching = True
-            S["last_input"] = ticks()
-            if S["card"]:
-                play("click"); close_card("ok")
-            elif p[0] > L.W * 2 // 3 or p[0] < L.W // 3:
-                step = 1 if p[0] > L.W // 2 else -1
-                S["page"] = (S["page"] + step) % len(pages())
-                S["redraw"] = True
-                play("click")
-    elif p == "up":
-        touching = False
+        try:
+            p = L.touch()
+        except OSError:                          # I2C glitch on the touch chip: skip this poll
+            p = None
+            S["touch_errs"] += 1
+        if isinstance(p, tuple):
+            if not touching:
+                touching = True
+                S["last_input"] = ticks()
+                if S["card"]:
+                    play("click"); close_card("ok")
+                elif p[0] > L.W * 2 // 3 or p[0] < L.W // 3:
+                    step = 1 if p[0] > L.W // 2 else -1
+                    S["page"] = (S["page"] + step) % len(pages())
+                    S["redraw"] = True
+                    play("click")
+        elif p == "up":
+            touching = False
 
-    # --- reminders ---
-    if S["card"] and S["card"]["level"] == "alert" and sounds_allowed() \
-            and since(S["last_alert_beep"]) > ALERT_REPEAT_MIN * 60_000:
-        play("alert"); S["last_alert_beep"] = ticks()
+        # --- reminders ---
+        if S["card"] and S["card"]["level"] == "alert" and sounds_allowed() \
+                and since(S["last_alert_beep"]) > ALERT_REPEAT_MIN * 60_000:
+            play("alert"); S["last_alert_beep"] = ticks()
 
-    # --- quiet hours start/end: LED off/on, header marker ---
-    q = silent()
-    if q != last_quiet:
-        last_quiet = q
-        update_rgb()
-        publish(T_SILENT, "ON" if q else "OFF", True)
-        print("quiet" if q else "sound on")
+        # --- quiet hours start/end: LED off/on, header marker ---
+        q = silent()
+        if q != last_quiet:
+            last_quiet = q
+            update_rgb()
+            publish(T_SILENT, "ON" if q else "OFF", True)
+            print("quiet" if q else "sound on")
 
-    # --- drawing ---
-    if S["redraw"]:
-        redraw()
-    elif not S["card"]:
-        name = page_name()
-        if name == "Air" and S["co2_graph_dirty"]:
-            draw_air(); S["air_dirty"] = False        # new 5-min point: values + graph
-        elif S["air_dirty"] and name == "Air":
-            draw_air_values(); S["air_dirty"] = False
-        if S["garden_dirty"]:
-            if is_garden(name):
-                draw_header(); draw_garden(name)
-            S["garden_dirty"] = False
-        if S["weather_dirty"]:
-            if name == "Weather":
-                draw_weather()
-            S["weather_dirty"] = False
-        status = (S["wifi"], S["mqtt"], silent())
-        if status != last_status:
-            draw_status(); last_status = status
-        m = local_time()[4]
-        if m != last_minute:
-            draw_clock(); last_minute = m
+        # --- drawing ---
+        if S["redraw"]:
+            redraw()
+        elif not S["card"]:
+            name = page_name()
+            if name == "Air" and S["co2_graph_dirty"]:
+                draw_air(); S["air_dirty"] = False        # new 5-min point: values + graph
+            elif S["air_dirty"] and name == "Air":
+                draw_air_values(); S["air_dirty"] = False
+            if S["garden_dirty"]:
+                if is_garden(name):
+                    draw_header(); draw_garden(name)
+                S["garden_dirty"] = False
+            if S["weather_dirty"]:
+                if name == "Weather":
+                    draw_weather()
+                S["weather_dirty"] = False
+            status = (S["wifi"], S["mqtt"], silent())
+            if status != last_status:
+                draw_status(); last_status = status
+            m = local_time()[4]
+            if m != last_minute:
+                draw_clock(); last_minute = m
 
-    # --- garden history + reminders ---
-    if since(last_hist_check) > 10_000:
-        last_hist_check = ticks()
-        if hist_sample():
-            S["garden_dirty"] = True
-        if wind_sample():
-            S["weather_dirty"] = True
-        if S["garden"]:
-            dry_reminder()
-        if since(last_hist_save) > HIST_SAVE_MIN * 60_000:
-            hist_save(); last_hist_save = ticks()
-        if S["co2_unsaved"] and since(last_co2_save) > CO2_SAVE_MIN * 60_000:
-            co2_save(); last_co2_save = ticks()
+        # --- garden history + reminders ---
+        if since(last_hist_check) > 10_000:
+            last_hist_check = ticks()
+            if hist_sample():
+                S["garden_dirty"] = True
+            if wind_sample():
+                S["weather_dirty"] = True
+            if S["garden"]:
+                dry_reminder()
+            if since(last_hist_save) > HIST_SAVE_MIN * 60_000:
+                hist_save(); last_hist_save = ticks()
+            if S["co2_unsaved"] and since(last_co2_save) > CO2_SAVE_MIN * 60_000:
+                co2_save(); last_co2_save = ticks()
 
-    # --- daily NTP resync ---
-    if S["wifi"] and since(last_time_sync) > 24 * 3600_000:
-        sync_time(); last_time_sync = ticks()
+        # --- daily NTP resync ---
+        if S["wifi"] and since(last_time_sync) > 24 * 3600_000:
+            sync_time(); last_time_sync = ticks()
 
-    if since(last_gc) > 60_000:
-        gc.collect(); last_gc = ticks()
-    time.sleep_ms(10)
+        if S["mqtt"] and (S["diag_now"] or since(last_diag) > DIAG_MIN * 60_000):
+            publish_diag(); last_diag = ticks(); S["diag_now"] = False
+
+        if since(last_gc) > 60_000:
+            gc.collect(); last_gc = ticks()
+        time.sleep_ms(10)
+    except KeyboardInterrupt:                # Thonny Stop / Ctrl-C
+        wdt_off()
+        raise
+    except Exception as e:
+        log_err("loop", e)
+        if since(err_win) > 60_000:
+            err_win, err_n = ticks(), 0
+        err_n += 1
+        if err_n > 20:                       # failing over and over: start clean
+            reboot("error storm: " + S["last_err"][:80])
+        S["redraw"] = True                   # repaint whatever was half drawn
+        time.sleep_ms(200)
