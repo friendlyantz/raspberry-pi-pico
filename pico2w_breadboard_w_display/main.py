@@ -1,12 +1,16 @@
 # main.py - Pico desk kit (52Pi Breadboard Kit Plus + Pico 2W) <-> Home Assistant over MQTT
-# MicroPython. Files on the Pico: main.py, kitlcd.py, kitio.py, secrets.py, lib/umqtt/simple.py
+# MicroPython. Files on the Pico: main.py, kitlcd.py, kitio.py, scd30.py, secrets.py, lib/umqtt/simple.py
 #
 # What it does (v1):
 #   - Boot screens, Wi-Fi + MQTT with auto-reconnect, availability (LWT), optional watchdog
 #   - HA auto-discovery: "Do not disturb" switch + device triggers for buttons/joystick
-#   - Air page: CO2 / temperature / humidity straight from the old sensor's MQTT topics, plus a
-#     24 h CO2 graph (5-min averages recorded on the Pico, saved to flash every 15 min) with
-#     800 / 1200 ppm threshold lines and 24 h min / avg / max
+#   - Air page: CO2 / temperature / humidity from the SCD30 wired to the kit (I2C1: SDA GP18,
+#     SCL GP19), published to the old MQTT topics (CO2, sensirion_*) so HA's sensors carry on.
+#     Without the sensor it falls back to reading those topics. Plus a 24 h CO2 graph (5-min
+#     averages recorded on the Pico, saved to flash every 15 min) with 800 / 1200 ppm threshold
+#     lines and 24 h min / avg / max. HA button "Calibrate CO2 to 420 ppm" (fresh air only).
+#   - CO2 cards: >= 800 ppm "Ventilate soon" (warn), >= 1200 ppm "Open a window" (alert), repeated
+#     every 15 min while it stays high; a rising tone when it's back below 750 ppm.
 #   - Notification cards: HA publishes JSON to picokit/notify -> full-screen card, sound, RGB
 #       K1 (right) short or tap = OK,   K2 (left) short = snooze sounds 30 min
 #   - Notifications page: last 6 notifications
@@ -38,6 +42,10 @@ import time, json, gc, network, machine, sys, io, os
 from umqtt.simple import MQTTClient
 import kitlcd as L
 import kitio as IO
+try:
+    import scd30
+except ImportError:
+    scd30 = None
 from secrets import WIFI_SSID, WIFI_PASSWORD, MQTT_BROKER, MQTT_PORT, MQTT_USERNAME, MQTT_PASSWORD
 
 # ---------------- settings ----------------
@@ -50,6 +58,10 @@ TZ_OFFSET_H = 10           # standard-time offset from UTC (10 = AEST, Melbourne
 DST_RULE = "AU"            # "AU" (1st Sun Oct..1st Sun Apr, VIC/NSW/ACT/TAS), "EU" or None
 TOPIC_CO2, TOPIC_TEMP, TOPIC_RH = "CO2", "sensirion_temperature", "sensirion_humidity"
 CO2_WARN, CO2_ALERT = 800, 1200
+CO2_SDA, CO2_SCL = 18, 19  # SCD30 on I2C1; CO2_SDA = None = read CO2 from the MQTT topics instead
+CO2_HYST = 50              # ppm below a threshold before its warning clears (no flapping)
+CO2_REMIND_MIN = 15        # show the CO2 card again this often while CO2 stays high (0 = never)
+CO2_STALE_S = 120          # no reading for this long -> restart the sensor's measurements
 SNOOZE_MIN = 30
 QUIET_DEFAULT = {"on": True, "start": "22:00", "end": "07:30"}   # until HA sets them
 CFG_FILE = "kit_settings.json"     # quiet-hours settings received from HA, kept across reboots
@@ -94,6 +106,7 @@ T_QSTART_SET, T_QSTART_STATE = T + "/quiet/start/set", T + "/quiet/start/state"
 T_QEND_SET, T_QEND_STATE = T + "/quiet/end/set", T + "/quiet/end/state"
 T_SILENT = T + "/silent"
 T_DIAG = T + "/diag"
+T_CO2_CAL = T + "/co2/calibrate"   # payload: reference ppm (HA button sends 420)
 
 # ---------------- colours ----------------
 rgb = L.rgb
@@ -116,6 +129,7 @@ S = {
     "weather": None, "weather_dirty": False,
     "cycle": True, "cycle_dirty": True, "last_input": -10_000_000, "last_flip": 0,
     "q_dirty": True, "co2_graph_dirty": False, "co2_unsaved": False,
+    "co2_level": 0, "co2_card_t": 0,
     "errs": 0, "last_err": "", "touch_errs": 0, "reset": "",
 }
 
@@ -414,6 +428,107 @@ def co2_add(v):
             CO2H.pop(0)
         S["co2_graph_dirty"] = True; S["co2_unsaved"] = True
     a[0], a[1], a[2] = slot, v, 1
+
+# --- SCD30 on the kit (I2C1). Without it, CO2 still comes from the MQTT topics as before ---
+SCD = None
+_scd = {"next": 0, "last": 0, "errs": 0}
+
+def scd_init():
+    global SCD
+    if CO2_SDA is None or scd30 is None:
+        return
+    try:
+        s = scd30.SCD30(sda=CO2_SDA, scl=CO2_SCL)
+        if scd30.ADDR not in s.i2c.scan():
+            print("no SCD30 on GP{}/GP{} - CO2 from MQTT".format(CO2_SDA, CO2_SCL))
+            return
+        s.start()                          # keeps the interval / ASC stored in the sensor
+        SCD = s
+        _scd["last"] = ticks()
+        print("SCD30 ok, firmware", s.firmware(), "| interval", s.interval, "s | ASC", s.asc)
+    except Exception as e:
+        log_err("scd30 init", e)
+
+def scd_poll():
+    # called every loop; talks to the sensor about once a second (~10 ms each time)
+    if SCD is None or since(_scd["next"]) < 0:
+        return
+    _scd["next"] = time.ticks_add(ticks(), 1000)
+    try:
+        if SCD.data_ready():
+            c, t, h = SCD.read()
+            _scd["errs"] = 0
+            if c > 100:                    # the first reading after a start can be 0 / garbage
+                _scd["last"] = ticks()
+                on_air(c, t, h)
+    except Exception as e:
+        _scd["errs"] += 1
+        if _scd["errs"] in (3, 30):        # log a run of errors once, not every second
+            log_err("scd30", e)
+    if since(_scd["last"]) > CO2_STALE_S * 1000:
+        _scd["last"] = ticks()
+        try:
+            SCD.start()
+        except Exception as e:
+            log_err("scd30 restart", e)
+
+def on_air(co2, temp, rh):
+    S["co2"], S["temp"], S["rh"] = co2, temp, rh
+    S["air_dirty"] = True
+    co2_add(co2)
+    co2_alarm(co2)
+    update_rgb()
+    publish(TOPIC_CO2, str(int(co2 + 0.5)), True)       # same topics/format as the old CO2 board,
+    publish(TOPIC_TEMP, "{:.1f}".format(temp), True)    # so HA's sensor.co2 etc. keep working
+    publish(TOPIC_RH, "{:.0f}".format(rh), True)
+
+def co2_level(v, cur):
+    # 0 = fine, 1 = >= CO2_WARN, 2 = >= CO2_ALERT; a level clears CO2_HYST below its threshold
+    lvl = cur
+    while lvl < 2 and v >= (CO2_WARN, CO2_ALERT)[lvl]:
+        lvl += 1
+    while lvl > 0 and v < (CO2_WARN, CO2_ALERT)[lvl - 1] - CO2_HYST:
+        lvl -= 1
+    return lvl
+
+def co2_card(v, lvl):
+    S["co2_card_t"] = ticks()
+    new_notification(json.dumps({
+        "title": "CO2 {} ppm".format(int(v + 0.5)),
+        "message": "Open a window - the air is stale" if lvl == 2 else "Ventilate soon",
+        "level": "alert" if lvl == 2 else "warn"}))
+    S["card"]["co2"] = True
+
+def co2_alarm(v):
+    # sounds go through new_notification / play, so DND, quiet hours and snooze silence them
+    old = S["co2_level"]
+    new = co2_level(v, old)
+    S["co2_level"] = new
+    if new > old:
+        co2_card(v, new)
+    elif new == 0 and old:
+        if S["card"] and S["card"].get("co2"):          # air is fine again: drop the open CO2 card
+            S["card"] = None; S["redraw"] = True
+            IO.led1(False)
+        play("ok")                                      # rising tone = back to normal
+    elif new and CO2_REMIND_MIN and not S["card"] \
+            and since(S["co2_card_t"]) > CO2_REMIND_MIN * 60_000:
+        co2_card(v, new)
+
+def co2_calibrate(msg):
+    try:
+        ref = int(float(msg))
+    except ValueError:
+        return
+    if SCD is None or not 400 <= ref <= 2000:
+        return
+    try:
+        SCD.calibrate(ref)
+        new_notification(json.dumps({"title": "CO2 sensor calibrated",
+                                     "message": "Reference set to {} ppm".format(ref),
+                                     "level": "info", "sound": False}))
+    except Exception as e:
+        log_err("scd30 calibrate", e)
 
 def _dash_h(x0, y, w, col):
     for x in range(x0, x0 + w, 6):
@@ -1079,6 +1194,10 @@ def on_msg(topic, msg):
         update_rgb()
     elif topic == T_HA_STATUS and msg == "online":
         S["disc_dirty"] = True             # HA restarted: re-send discovery
+    elif topic == T_CO2_CAL:
+        co2_calibrate(msg)
+    elif SCD is not None:
+        return                             # CO2 comes from the kit's own sensor
     else:
         try:
             v = float(msg)
@@ -1162,6 +1281,14 @@ def send_discovery():
         publish("homeassistant/device_automation/{}/{}/config".format(DEVICE_ID, payload),
                 json.dumps(cfg), True)
         feed()
+    cal_topic = "homeassistant/button/{}/co2_cal/config".format(DEVICE_ID)
+    if SCD is not None:
+        cal = {"name": "Calibrate CO2 to 420 ppm (fresh air only)", "unique_id": DEVICE_ID + "_co2_cal",
+               "command_topic": T_CO2_CAL, "payload_press": "420", "availability_topic": T_AVAIL,
+               "icon": "mdi:tune-vertical", "entity_category": "config", "device": DEVICE}
+        publish(cal_topic, json.dumps(cal), True)
+    else:
+        publish(cal_topic, "", True)       # no sensor on the kit: remove the button from HA
     S["disc_dirty"] = False
 
 def mqtt_connect():
@@ -1177,8 +1304,10 @@ def mqtt_connect():
             client.connect(timeout=5)       # newer umqtt.simple: don't hang on a dead broker
         except TypeError:
             client.connect()                # older umqtt.simple without the timeout argument
-        for t in (T_NOTIFY, T_DND_SET, T_CYCLE_SET, T_HA_STATUS, T_GARDEN, T_WEATHER,
-                  T_QON_SET, T_QSTART_SET, T_QEND_SET, TOPIC_CO2, TOPIC_TEMP, TOPIC_RH):
+        topics = [T_NOTIFY, T_DND_SET, T_CYCLE_SET, T_HA_STATUS, T_GARDEN, T_WEATHER,
+                  T_QON_SET, T_QSTART_SET, T_QEND_SET]
+        topics += [T_CO2_CAL] if SCD is not None else [TOPIC_CO2, TOPIC_TEMP, TOPIC_RH]
+        for t in topics:
             client.subscribe(t)
         S["mqtt"] = True
         publish(T_AVAIL, "online", True)
@@ -1247,6 +1376,7 @@ hist_load()
 cfg_load()
 wind_load()
 co2_load()
+scd_init()                                 # before MQTT: decides which CO2 topics to subscribe to
 L.init()
 IO.rgb(0, 0, 0)
 if SAFE_MODE:
@@ -1290,6 +1420,7 @@ while True:
     try:
         feed()
         IO.tick()
+        scd_poll()
 
         # --- network ---
         S["wifi"] = wlan.isconnected()
