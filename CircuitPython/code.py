@@ -162,9 +162,17 @@ buzzer = digitalio.DigitalInOut(board.GP14)
 buzzer.direction = digitalio.Direction.OUTPUT
 buzzer.value = False
 
-led = digitalio.DigitalInOut(board.GP18)
-led.direction = digitalio.Direction.OUTPUT
-led.value = False
+led1 = digitalio.DigitalInOut(board.GP18)
+led1.direction = digitalio.Direction.OUTPUT
+led1.value = False
+
+led2 = digitalio.DigitalInOut(board.GP19)
+led2.direction = digitalio.Direction.OUTPUT
+led2.value = False
+
+led4 = digitalio.DigitalInOut(board.GP21)
+led4.direction = digitalio.Direction.OUTPUT
+led4.value = False
 
 start_pause_button = DebouncedButton(board.GP10)
 reset_dose_button = DebouncedButton(board.GP11)
@@ -193,6 +201,8 @@ last_error = None
     sunscreen_active,
     dose_state_found,
 ) = load_dose_state()
+led2.value = sunscreen_active
+led4.value = tracking_active
 if not dose_state_found:
     save_dose_state(dose_uv_minutes, tracking_active, sunscreen_active)
     print("Initialized UV dose state")
@@ -462,6 +472,8 @@ try:
         now = time.monotonic()
         update_dose(now)
         update_control_buttons(now)
+        led2.value = sunscreen_active
+        led4.value = tracking_active
         wifi_ready = ensure_wifi(now)
         if wifi_ready:
             sync_clock(now)
@@ -488,10 +500,10 @@ try:
         rate = click_rate(current_uv) if current_uv is not None else 0
         if rate > 0 and now >= next_beep:
             buzzer.value = not muted
-            led.value = True
+            led1.value = True
             time.sleep(BEEP_ON_S)
             buzzer.value = False
-            led.value = False
+            led1.value = False
             next_beep = time.monotonic() + random_click_delay(rate)
             clicks_in_window += 1
 
@@ -519,8 +531,12 @@ try:
 finally:
     buzzer.value = False
     buzzer.deinit()
-    led.value = False
-    led.deinit()
+    led1.value = False
+    led1.deinit()
+    led2.value = False
+    led2.deinit()
+    led4.value = False
+    led4.deinit()
     start_pause_button.deinit()
     reset_dose_button.deinit()
     sunscreen_button.deinit()

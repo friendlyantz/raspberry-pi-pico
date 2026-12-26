@@ -14,7 +14,9 @@ on CircuitPython main script is called `code.py`, on MicroPython `main.py`
 
 ## UV buzzer
 
-`code.py` uses GP14 for the buzzer, GP18 for LED1, and reads Melbourne's UV
+`code.py` uses GP14 for the buzzer, GP18 for LED1, GP19 for LED2, and GP21 for
+LED4. LED1 flashes with buzzer clicks; LED2 stays lit when protection mode is
+on; LED4 stays lit while UV tracking is running. The code reads Melbourne's UV
 index directly from ARPANSA's XML feed. ARPANSA updates the feed approximately
 once per minute, and the Pico polls it every 60 seconds. The Pico no longer
 needs Home Assistant URLs or an access token. The 128x64 SSD1306 display uses
